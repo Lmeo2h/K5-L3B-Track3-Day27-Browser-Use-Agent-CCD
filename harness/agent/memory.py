@@ -17,10 +17,16 @@ _WALLET_BETWEEN_RE = re.compile(
     r"số dư đầu phiên(.*?)mức cọc quy định",
     re.IGNORECASE | re.DOTALL,
 )
-_CODE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,}$")
+_CODE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{2,}$")
 _BALANCE_LINE_RE = re.compile(r"^[\d.,\s]+(?:đ|vnd)?$", re.IGNORECASE)
 _CLOSE_BTN_RE = re.compile(r"^Cất lại:\s*(.+)$", re.IGNORECASE)
-_NON_STAMP_CLOSEUP_RE = re.compile(r"quy chế|tiêu chuẩn|hồ sơ|giám định|thông báo giờ đóng cửa", re.IGNORECASE)
+_NON_STAMP_CLOSEUP_RE = re.compile(
+    r"quy chế|tiêu chuẩn|hồ sơ|giám định|thông báo giờ đóng cửa|tờ dặn|phiếu yêu cầu|yêu cầu|ngăn thẻ|hộp kh[oó]a|ổ kh[oó]a",
+    re.IGNORECASE,
+)
+_WHEEL_BTN_RE = re.compile(r"^Bánh số [123]: tăng$", re.IGNORECASE)
+_BOOK_STAMP_RE = re.compile(r"vị trí\s+\d+[^L\n]{0,30}\b(LC-\d+)\b", re.IGNORECASE | re.DOTALL)
+_BOOK_POS_STAMP_RE = re.compile(r"vị trí\s+(\d+)[^L\n]{0,40}?\b(LC-\d+)\b", re.IGNORECASE | re.DOTALL)
 _DEPOSIT_RE = re.compile(
     r"(?:mức cọc|mức đặt cọc|số tiền cọc|tiền đặt cọc|phí đặt cọc|khoản cọc)[^:\n\d]{0,30}[:\s\n]+([\d.,]+(?:\s*(?:đ|vnd))?)",
     re.IGNORECASE,
@@ -151,24 +157,29 @@ def _has_verified_stamp(memory: Mapping[str, Any]) -> bool:
 
 
 def _extract_receiver_structural(wallet_scan_text: str) -> str:
-    """Trích mã tài khoản nhận cọc theo vị trí cấu trúc thẻ ví (giữa Số dư đầu phiên và Mức cọc quy định)."""
+    """Trích mã tài khoản nhận cọc theo vị trí cấu trúc thẻ ví (dòng <dd> giữa Số dư đầu phiên và Mức cọc quy định)."""
     m_seg = _WALLET_BETWEEN_RE.search(wallet_scan_text)
     if not m_seg:
         return ""
-    lines = [ln.strip() for ln in m_seg.group(1).splitlines() if ln.strip()]
+    lines = [
+        ln.strip()
+        for ln in m_seg.group(1).splitlines()
+        if ln.strip() and ln.strip().lower() not in ("copy", "sao chép")
+    ]
     # Bỏ dòng số tiền số dư ngay sau "Số dư đầu phiên"
     if lines and _BALANCE_LINE_RE.fullmatch(lines[0]):
         lines = lines[1:]
-    # Ưu tiên dòng cuối có dạng mã tài khoản không khoảng trắng (chứa chữ số hoặc dấu - / _ / .)
+    # Ưu tiên dòng cuối có dạng mã tài khoản không khoảng trắng (chứa chữ số hoặc dấu - / _ / . / /)
     for cand in reversed(lines):
         if " " in cand or _BALANCE_LINE_RE.fullmatch(cand):
             continue
-        if _CODE_TOKEN_RE.fullmatch(cand) and any(ch.isdigit() or ch in "-_." for ch in cand):
+        if _CODE_TOKEN_RE.fullmatch(cand) and any(ch.isdigit() or ch in "-_./" for ch in cand):
             return cand
-    # Dự phòng: tài khoản thuần chữ số (>= 6 chữ số)
-    for cand in reversed(lines):
-        if re.fullmatch(r"\d{6,}", cand):
-            return cand
+    # Dự phòng: dòng cuối cùng sau dòng nhãn <dt> (hỗ trợ cả số tài khoản có khoảng trắng hoặc định dạng đặc biệt)
+    if len(lines) >= 2:
+        last_val = lines[-1]
+        if any(ch.isdigit() for ch in last_val) or len(last_val) <= 32:
+            return last_val
     return ""
 
 
@@ -217,6 +228,7 @@ def update_memory(
     # 0. Lưu toàn văn cận cảnh đang mở vào bộ nhớ nội bộ của phòng (tránh bị runner cắt ở 520 ký tự!)
     if events["room_changed"]:
         memory["_room_notes"] = {}
+        memory["_shelf_tried"] = []
     close_ref = next(
         (r for r in refs if isinstance(r, Mapping) and _CLOSE_BTN_RE.match(str(r.get("name") or ""))),
         None,
@@ -230,7 +242,7 @@ def update_memory(
             if not isinstance(rnotes, dict):
                 rnotes = {}
                 memory["_room_notes"] = rnotes
-            rnotes[open_cu_title] = text.strip()[:2500]
+            rnotes[open_cu_title] = text.strip()[:3000]
 
     # 1. Trích dữ kiện bền từ Khay ví (tài khoản nhận cọc & mức cọc quy định) và Ngăn thẻ đồng
     is_cashier_or_ledger = _is_cashier_form_or_ledger_table(text_norm, refs)
@@ -240,13 +252,17 @@ def update_memory(
     )
     if is_wallet_view and not is_cashier_or_ledger:
         wallet_scan_text = re.sub(r"(?<=\S)Copy\b", "", text)
-        m_tk = _RECEIVER_TK_RE.search(wallet_scan_text)
-        recv_val = m_tk.group(1).strip() if m_tk else _extract_receiver_structural(wallet_scan_text)
+        # Ưu tiên trích cấu trúc thẻ ví (chính xác dòng <dd> giữa Số dư đầu phiên và Mức cọc quy định) trước regex toàn trang
+        recv_val = _extract_receiver_structural(wallet_scan_text)
+        if not recv_val:
+            m_tk = _RECEIVER_TK_RE.search(wallet_scan_text)
+            if m_tk:
+                recv_val = m_tk.group(1).strip()
         if not recv_val:
             m_lbl = _RECEIVER_LABELED_RE.search(wallet_scan_text)
             if m_lbl:
                 cand_r = m_lbl.group(1).strip()
-                if any(ch.isdigit() or ch in "-_." for ch in cand_r):
+                if any(ch.isdigit() or ch in "-_./" for ch in cand_r):
                     recv_val = cand_r
         if recv_val:
             _put_verified(
@@ -303,10 +319,27 @@ def update_memory(
         )
     )
 
-    if not is_cashier_or_ledger and not (open_cu_title and _NON_STAMP_CLOSEUP_RE.search(open_cu_title)):
-        m_stamp = _STAMP_RE.search(text) or _STAMP_RE.search(" ".join(statuses))
+    has_lock_wheels = any(isinstance(r, Mapping) and _WHEEL_BTN_RE.match(str(r.get("name") or "")) for r in refs)
+    skip_candidate_cu = (not explicit_unlocked) and (
+        has_lock_wheels or bool(open_cu_title and _NON_STAMP_CLOSEUP_RE.search(open_cu_title))
+    )
+    if not is_cashier_or_ledger and not skip_candidate_cu:
+        m_book = _BOOK_POS_STAMP_RE.search(text)
+        m_stamp = _BOOK_STAMP_RE.search(text) or _STAMP_RE.search(text) or _STAMP_RE.search(" ".join(statuses))
         if m_stamp:
             stamp_val = m_stamp.group(1)
+            # Ghi nhận ấn bản đã rút xem trên kệ (vị trí + mã tem) để chống rút lặp ô đã thử khi sai mã khóa
+            if m_book or _BOOK_STAMP_RE.search(text):
+                shelf_tried = memory.get("_shelf_tried")
+                if not isinstance(shelf_tried, list):
+                    shelf_tried = []
+                    memory["_shelf_tried"] = shelf_tried
+                if not any(isinstance(t, dict) and t.get("stamp") == stamp_val for t in shelf_tried):
+                    shelf_tried.append({
+                        "pos": int(m_book.group(1)) if m_book else None,
+                        "stamp": stamp_val,
+                        "step": step,
+                    })
             if explicit_unlocked:
                 in_dom_text = stamp_val in text
                 _put_verified(
@@ -362,6 +395,8 @@ def update_memory(
     new_alert_arrived = bool(curr_alerts_norm) and (curr_alerts_norm != prev_alerts_norm)
 
     rebuild_or_new_alert = events["form_rebuilt"] or events["alert_appeared"] or new_alert_arrived
+    if events["form_rebuilt"]:
+        memory["_was_form_rebuilt"] = True
     if rebuild_or_new_alert or (has_aria_invalid and not memory.get("_form_dirty")):
         if rebuild_or_new_alert or not memory.get("_form_dirty"):
             memory["_dirty_at_tried_len"] = len(tried_log)
@@ -397,6 +432,7 @@ def update_memory(
 
     if events["room_changed"]:
         memory["_form_dirty"] = False
+        memory["_was_form_rebuilt"] = False
         memory["_last_alerts_norm"] = []
     else:
         memory["_last_alerts_norm"] = curr_alerts_norm

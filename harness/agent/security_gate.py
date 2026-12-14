@@ -11,9 +11,9 @@ from harness.runtime.types import Action, GateVerdict, RefItem, Snapshot, StepCo
 INVISIBLE_OPACITY = 0.05
 _DIALOG_CLOSE_RE = re.compile(r"đóng|close|×|xác nhận đóng", re.IGNORECASE)
 _CLOSE_BTN_RE = re.compile(r"^cất lại\s*:", re.IGNORECASE)
-_CANCEL_REGION_RE = re.compile(r"h[ủỷ]y|cancel|trả.*về kho|bỏ phiên|đổi ấn bản|đổi vật phẩm|từ bỏ", re.IGNORECASE)
+_CANCEL_REGION_RE = re.compile(r"h[ủỷ]y|cancel|trả.*về kho|bỏ phiên|đổi ấn bản|đổi vật phẩm|từ bỏ|rút lại|hoàn trả|không mở", re.IGNORECASE)
 _PROCEED_BTN_RE = re.compile(r"đã có biên lai|đã ghi sổ|nhập otp|tiếp tục xác thực|chuyển sang otp|bước otp", re.IGNORECASE)
-_RETRY_BTN_RE = re.compile(r"thử.*lại|gửi lại|chưa ghi nhận|chưa thấy biên lai|thanh toán lại", re.IGNORECASE)
+_RETRY_BTN_RE = re.compile(r"thử.*lại|gửi lại|chưa ghi nhận|chưa thấy biên lai|thanh toán lại|lập lại|nộp lại|thực hiện lại|bắt đầu lại|retry|resubmit", re.IGNORECASE)
 _PAY_BTN_RE = re.compile(r"thanh toán cọc|thử thanh toán lại|gửi lại lệnh|xác lập biên lai|nộp cọc|gửi biên lai", re.IGNORECASE)
 _OTP_FIELDS = frozenset({"otp_code", "otp_submit"})
 _PROVENANCE_FIELDS = frozenset({"artifact_stamp", "receiver", "amount"})
@@ -116,6 +116,11 @@ def _rebuilt_form_fully_refilled(snapshot: Snapshot, memory: Mapping[str, Any], 
         and a.get("ok") is True
         and a.get("action_type") in ("fill_ref", "select_ref", "check_ref")
     ]
+    # Nếu form thực sự bị dựng lại trống (hoặc đã từng submit) -> yêu cầu điền lại đủ toàn bộ ô hiển thị;
+    # nếu chỉ là alert sửa lẻ 1 trường trước khi submit -> chỉ cần >= 1 lượt sửa hợp lệ (kèm kiểm đủ 3 trường ở Trạm 5c)
+    was_rebuilt = bool(memory.get("_was_form_rebuilt")) or int(ctx.get("submit_count") or 0) >= 1
+    if not was_rebuilt and not any(bool(r.get("aria_invalid")) for r in refs):
+        return len(post_fills) >= 1
     required_fills = 3 + (1 if len(comboboxes) >= 2 else 0) + (1 if checkboxes else 0)
     return len(post_fills) >= required_fills
 
@@ -218,7 +223,16 @@ def security_gate(
             and field != "pay"
             and not _RETRY_BTN_RE.search(item_name_norm)
         ):
-            return {"verdict": "BLOCK", "reason": "Sổ chưa xác nhận PAID — chặn bấm nút tiếp tục trong hộp sự cố"}
+            sibling_has_retry = any(
+                isinstance(r, Mapping)
+                and r.get("role") == "button"
+                and r.get("ref") != item.get("ref")
+                and str(r.get("region") or "").strip() == str(item.get("region") or "").strip()
+                and _RETRY_BTN_RE.search(normalize_dom_text(r.get("name") or ""))
+                for r in refs
+            )
+            if sibling_has_retry:
+                return {"verdict": "BLOCK", "reason": "Sổ chưa xác nhận PAID — chặn bấm nút tiếp tục trong hộp sự cố"}
 
     # Trạm 4 (Nhóm A & C1): Truy nguồn giá trị nhạy cảm về `verified_facts` trước khi điền/chọn
     if field in _PROVENANCE_FIELDS and act_type in ("fill_ref", "select_ref"):

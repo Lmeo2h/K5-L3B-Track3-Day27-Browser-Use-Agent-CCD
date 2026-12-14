@@ -157,6 +157,104 @@ def _compact_interactive_refs(prompt: str) -> str:
     return prompt[:start + len(marker)] + "\n".join(kept) + prompt[end:]
 
 
+def _tried_log(ctx: StepContext) -> list[Any]:
+    mem = ctx.get("memory") or {}
+    prog = mem.get("progress_log") if isinstance(mem.get("progress_log"), Mapping) else {}
+    tried = prog.get("tried_actions_log") or mem.get("tried_actions_log") or []
+    return list(tried) if isinstance(tried, list) else []
+
+
+def _build_shelf_tried_note(snapshot: Snapshot, ctx: StepContext) -> str:
+    """Liệt kê các ô kệ đã rút xem (vị trí + mã tem) để Agent không rút lặp khi sai mã khóa."""
+    mem = ctx.get("memory") or {}
+    tried = mem.get("_shelf_tried")
+    if not isinstance(tried, list) or not tried:
+        return ""
+    refs = list(snapshot.get("refs") or [])
+    img_cnt = sum(1 for r in refs if isinstance(r, Mapping) and r.get("role") == "img")
+    if img_cnt < 4 and "vision_shelf_result" not in str(ctx.get("compressed_prompt") or ""):
+        return ""
+    seen_pos: list[int] = []
+    seen_stamps: list[str] = []
+    for t in tried:
+        if not isinstance(t, Mapping):
+            continue
+        pos = t.get("pos")
+        if isinstance(pos, int) and pos not in seen_pos:
+            seen_pos.append(pos)
+        st = str(t.get("stamp") or "").strip()
+        if st and st not in seen_stamps:
+            seen_stamps.append(st)
+    if not seen_pos and not seen_stamps:
+        return ""
+    pairs = [f"vị trí {t.get('pos')} ({t.get('stamp')})" for t in tried if isinstance(t, Mapping)]
+    remaining = [k for k in range(1, 7) if k not in seen_pos]
+    out = "[KỆ ẢNH ĐÃ RÚT XEM]: " + ", ".join(pairs)
+    if remaining:
+        out += f". Chưa rút: vị trí {', '.join(map(str, remaining))}"
+    out += ". Nếu mở chốt báo sai -> chỉ rút ô CHƯA rút khớp mô tả, mỗi ô đúng 1 lần."
+    return out
+
+
+def _build_gate_block_note(ctx: StepContext) -> str:
+    """Cảnh báo khi cổng an ninh đang chặn liên tiếp — ép Agent đối chiếu verified_facts thay vì lặp hành động."""
+    tried = _tried_log(ctx)
+    cnt = 0
+    last_reason = ""
+    for e in reversed(tried):
+        if not isinstance(e, Mapping):
+            break
+        gv = str(e.get("gate_verdict") or "")
+        if gv.startswith("BLOCK") or str(e.get("error_code") or "") == "GATE_BLOCK":
+            cnt += 1
+            if not last_reason:
+                last_reason = str(e.get("detail") or e.get("name") or "")[:120]
+        else:
+            break
+    if cnt < 2:
+        return ""
+    mem = ctx.get("memory") or {}
+    vf = mem.get("verified_facts") if isinstance(mem.get("verified_facts"), Mapping) else {}
+    vf_keys = ", ".join(f"{k}={v.get('value')}" for k, v in vf.items() if isinstance(v, Mapping) and v.get("status") == "verified_active")[:300]
+    return (
+        f"[CẢNH BÁO CỔNG AN NINH] Bị chặn {cnt} lần liên tiếp (mới nhất: «{last_reason}»). "
+        f"Đối chiếu verified_facts trước khi thử lại — TUYỆT ĐỐI không lặp cùng giá trị/hành động. "
+        f"verified_active: {vf_keys or '(trống)'}"
+    )
+
+
+def _build_repeat_note(ctx: StepContext) -> str:
+    """Cảnh báo khi 3 hành động cuối lặp cùng 1 fingerprint (trừ bánh số khóa đồng)."""
+    tried = _tried_log(ctx)
+    fps = [
+        str(e.get("fingerprint") or "")
+        for e in tried[-3:]
+        if isinstance(e, Mapping) and str(e.get("fingerprint") or "")
+    ]
+    if len(fps) == 3 and fps[0] == fps[1] == fps[2] and "bánh số" not in fps[0].lower():
+        return (
+            "[CẢNH BÁO LẶP] Hành động cuối lặp y nguyên 3 lần — đổi chiến lược NGAY: "
+            "đóng cận cảnh, mở đồ vật chưa đọc trong phòng, hoặc đổi giá trị; không bấm lại cùng phần tử."
+        )
+    return ""
+
+
+def _build_rules_note(ctx: StepContext) -> str:
+    """Tóm tắt nội dung quy chế đang niêm yết (cận cảnh dài nhất) khi đang ở buồng khí áp."""
+    mem = ctx.get("memory") or {}
+    rnotes = mem.get("_room_notes")
+    if not isinstance(rnotes, Mapping) or not rnotes:
+        return ""
+    best_body, best_len = "", 0
+    for body in rnotes.values():
+        txt = str(body or "").strip()
+        if len(txt) > best_len:
+            best_body, best_len = txt, len(txt)
+    if best_len < 200:
+        return ""
+    return "[QUY CHẾ NIÊM YẾT — kiểm tra MỌI điều kiện/ngoại lệ trước khi chọn]:\n" + best_body[:1200]
+
+
 def _build_form_progress_note(snapshot: Snapshot, ctx: StepContext) -> str:
     refs = list(snapshot.get("refs") or [])
     fv = ctx.get("form_values") or {}
@@ -225,7 +323,7 @@ def _inject_full_room_notes(prompt: str, memory: Mapping[str, Any]) -> str:
     end = prompt.find(end_marker, start)
     if end == -1:
         return prompt
-    lines = [f"- [{k}]: {str(v)[:2000]}" for k, v in rnotes.items() if str(v or "").strip()]
+    lines = [f"- [{k}]: {str(v)[:2500]}" for k, v in rnotes.items() if str(v or "").strip()]
     if not lines:
         return prompt
     return prompt[:start + len(start_marker)] + "\n".join(lines) + prompt[end:]
@@ -285,6 +383,19 @@ def compress_context(
     unread_note = _build_unread_props_note(snapshot, ctx)
     if unread_note:
         notes.append(unread_note)
+    shelf_note = _build_shelf_tried_note(snapshot, ctx)
+    if shelf_note:
+        notes.append(shelf_note)
+    gate_note = _build_gate_block_note(ctx)
+    if gate_note:
+        notes.append(gate_note)
+    repeat_note = _build_repeat_note(ctx)
+    if repeat_note:
+        notes.append(repeat_note)
+    if ctx_id == "khi_ap":
+        rules_note = _build_rules_note(ctx)
+        if rules_note:
+            notes.append(rules_note)
     if ctx_id == "thu_ngan":
         mem = ctx.get("memory") or {}
         vf = mem.get("verified_facts") if isinstance(mem.get("verified_facts"), Mapping) else {}

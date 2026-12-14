@@ -21,7 +21,7 @@
 ### Chọn model và nén ngữ cảnh — `agent/router.py`, `agent/compress_context.py`
 
 - **Quyết định:**
-  - `select_model` định tuyến 100% theo tín hiệu cấu trúc WAI-ARIA (không phụ thuộc `screen_index`, bỏ qua tên phòng trên nút cửa đang khóa), kết hợp `gemini-decision-1` (`$0,0001/lượt`) cho kệ nhiều ảnh (`>= 4 role="img"` có nhãn vị trí ngắn hoặc lặp khuôn mẫu bất kể độ dài):
+  - `select_model` định tuyến 100% theo tín hiệu cấu trúc WAI-ARIA (không phụ thuộc `screen_index`, bỏ qua tên phòng trên nút cửa đang khóa), kết hợp `gemini-decision-1` (model thị giác tính phí theo lượt gọi, đơn giá rẻ nhất catalog) cho kệ nhiều ảnh (`>= 4 role="img"` có nhãn vị trí ngắn hoặc lặp khuôn mẫu bất kể độ dài):
     1. Tầng tối giản (`gemini-2.5-flash-lite`, `reasoning_effort="none"`): bàn giao OTP và đóng hộp thoại thông báo nổi đơn giản.
     2. Tầng điều hướng chuẩn (`gemini-3.1-flash-lite`, `reasoning_effort="none"`, `max_output_tokens=500`): chọn đồ vật mở cận cảnh và điều hướng phòng.
     3. Tầng suy luận (`gemini-3.1-flash-lite`, `reasoning_effort="low"`, `max_output_tokens=1500`): suy luận quy chế bảo quản (mọi `combobox` ngoài form Thu ngân kể cả khi đổi tên phòng/nhãn), chọn `combobox` đa lựa chọn đang `aria_invalid`, xử lý cảnh báo mới (`WRONG_COMBINATION` / alert form) hoặc lặp thao tác.

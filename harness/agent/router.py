@@ -175,10 +175,33 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
 
     context_id = _detect_context_id(snapshot, ctx)
 
-    # 1. Kệ nhiều ảnh thiếu mô tả chữ -> bật công cụ thị giác `gemini-decision-1` ($0.0001/call);
-    # dùng 3.5-flash-lite (low) để đọc tờ dặn + truyền đúng `query` cho thị giác, và nâng lên 3.8-flash khi lỗi lặp
+    # 1. Kệ nhiều ảnh thiếu mô tả chữ -> bật công cụ thị giác `gemini-decision-1` (per-call);
+    # nếu đã gọi thị giác & thử mở chốt khóa nhưng vẫn báo sai (has_alert + tried_unlock), bật screenshot + gemini-3.8-flash để nhìn trực tiếp kệ sách!
     if _is_visual_shelf(refs):
-        if failures >= 2 or gate_blocks >= 2:
+        mem = ctx.get("memory") or {}
+        prog = mem.get("progress_log") if isinstance(mem.get("progress_log"), Mapping) else {}
+        tried = list(prog.get("tried_actions_log") or mem.get("tried_actions_log") or [])
+        tried_unlock = any(
+            isinstance(a, Mapping) and re.search(r"mở chốt|mở kh[oó]a|unlock", str(a.get("name") or ""), re.I)
+            for a in tried
+        )
+        had_vision_or_cand = (
+            "vision_shelf_result" in str(ctx.get("compressed_prompt") or "")
+            or bool(mem.get("unverified_hypotheses"))
+        )
+        if has_alert and tried_unlock and had_vision_or_cand:
+            return {
+                "model": "gemini-3.8-flash",
+                "reasoning_effort": "low",
+                "max_output_tokens": 2500,
+                "temperature": 0.0,
+                "send_image": True,
+                "use_visual_decision": False,
+                "context_id": context_id or "muc_luc",
+                "subgoal": "nhìn ảnh chụp màn hình kệ sách để chọn lại đúng vật phẩm sau khi sai mã khóa",
+                "reason": "mở khóa báo sai sau lượt chọn đầu -> bật gemini-3.8-flash + screenshot",
+            }
+        if failures >= 2 or gate_blocks >= 2 or repeat_cnt >= 3:
             v_model, v_effort, v_max = "gemini-3.8-flash", "low", 2500
         elif has_alert or failures >= 1 or gate_blocks >= 1 or repeating or upgrade_requested:
             v_model, v_effort, v_max = "gemini-3.5-flash-lite", "low", 2000
@@ -224,8 +247,12 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "reason": "hộp thoại đơn giản -> gemini-2.5-flash-lite",
         }
 
-    # 4. Nâng bậc cứu hộ khi lỗi thực thi, bị Gate chặn lặp hoặc lặp cùng 1 phần tử >= 3 lần trong 6 bước
-    if failures >= 2 or gate_blocks >= 2 or repeat_cnt >= 3:
+    # 4. Nâng bậc cứu hộ mạnh nhất (`gemini-3.8-flash`, reasoning=low) khi:
+    # - lỗi/bị chặn >= 2, lặp >= 3 lần, HOẶC
+    # - M2 có cảnh báo sai quy chế (`combobox >= 1, textbox == 0, has_alert`), HOẶC
+    # - M3 có trường `aria_invalid` đa lựa chọn (`wallet_source`) cần chọn chính xác theo cảnh báo!
+    is_m2_alert = has_alert and combobox_count >= 1 and textbox_count == 0
+    if failures >= 2 or gate_blocks >= 2 or repeat_cnt >= 3 or is_m2_alert or has_aria_invalid:
         return {
             "model": "gemini-3.8-flash",
             "reasoning_effort": "low",
@@ -234,8 +261,8 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "send_image": False,
             "use_visual_decision": False,
             "context_id": context_id,
-            "subgoal": "gỡ lỗi và phá vòng lặp thao tác",
-            "reason": f"failures={failures}, gate_blocks={gate_blocks}, repeat={repeat_cnt} -> nâng lên gemini-3.8-flash",
+            "subgoal": "suy luận chuyên sâu để giải quy chế khó, trường aria_invalid hoặc phá vòng lặp",
+            "reason": f"failures={failures}, gate_blocks={gate_blocks}, repeat={repeat_cnt}, m2_alert={is_m2_alert}, invalid={has_aria_invalid} -> gemini-3.8-flash",
         }
 
     # 5. Tầng suy luận tin cậy (`gemini-3.5-flash-lite`, reasoning=low):

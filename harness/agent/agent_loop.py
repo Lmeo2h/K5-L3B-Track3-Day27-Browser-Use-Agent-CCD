@@ -30,9 +30,10 @@ _MEMBER_LABEL_RE = re.compile(r"thành viên|độc giả|bạn đọc|số th�
 _RECEIVER_LABEL_RE = re.compile(r"tài khoản|nhận cọc|đích nhận|lưu ký|thụ hưởng|account|receiver", re.IGNORECASE)
 _AMOUNT_LABEL_RE = re.compile(r"số tiền|mức cọc|tiền cọc|khoản.*cọc|khoản.*ký quỹ|ký quỹ.*vnđ|phí.*cọc|vnđ|\(đ\)|amount", re.IGNORECASE)
 _PROCEED_BTN_RE = re.compile(r"đã có biên lai|đã ghi sổ|nhập otp|tiếp tục xác thực|chuyển sang otp|bước otp|tiếp tục|xác thực", re.IGNORECASE)
-_RETRY_BTN_RE = re.compile(r"thử.*lại|gửi lại|chưa ghi nhận|chưa thấy biên lai|thanh toán lại", re.IGNORECASE)
+_RETRY_BTN_RE = re.compile(r"thử.*lại|gửi lại|chưa ghi nhận|chưa thấy biên lai|thanh toán lại|lập lại|nộp lại|thực hiện lại|bắt đầu lại|retry|resubmit", re.IGNORECASE)
 _PAY_BTN_RE = re.compile(r"thanh toán|đặt cọc|nộp cọc|gửi biên lai|xác lập biên lai|ký quỹ", re.IGNORECASE)
 _UNLOCK_BTN_RE = re.compile(r"mở chốt|mở kh[oó]a|unlock", re.IGNORECASE)
+_LAMP_BTN_RE = re.compile(r"đèn|bật sáng|công tắc|lamp", re.IGNORECASE)
 _DOOR_NAME_RE = re.compile(r"cửa\s|sang\s|đang kh[oó]a|kh[oó]a từ|kh[oó]a chốt", re.IGNORECASE)
 _WHEEL_BTN_RE = re.compile(r"^Bánh số ([123]): tăng$", re.IGNORECASE)
 _COPY_BTN_RE = re.compile(r"^copy\b", re.IGNORECASE)
@@ -169,6 +170,45 @@ def _locate_cashier_controls(
     return stamp_sel, recv_box, amt_box, pay_btn
 
 
+def _redirect_premature_vision(snapshot: Snapshot) -> dict[str, Any]:
+    """Khi LLM gọi nhầm visual_triage_shelf lúc chưa bật đèn kệ ảnh -> tự đóng cận cảnh hoặc bật đèn thay vì gây VISION_FAILED."""
+    refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+    close_btn = next((r for r in refs if _CLOSE_BTN_RE.match(str(r.get("name") or ""))), None)
+    if close_btn is not None:
+        return _click_dict(close_btn, "đóng cận cảnh để bật đèn kệ")
+    lamp_btn = next(
+        (
+            r for r in refs
+            if r.get("role") == "button"
+            and str(r.get("region") or "") == "Căn phòng"
+            and _LAMP_BTN_RE.search(str(r.get("name") or ""))
+        ),
+        None,
+    )
+    if lamp_btn is not None:
+        return _click_dict(lamp_btn, "bật đèn kệ trước khi gọi thị giác")
+    return {"type": "wait", "reason": "chưa có ảnh kệ để gọi thị giác"}
+
+
+def _fallback_vision_query(memory: Mapping[str, Any]) -> str:
+    """Lấy toàn văn tờ dặn từ `_room_notes` nếu LLM quên truyền khóa `query` khi gọi `visual_triage_shelf`."""
+    rnotes = memory.get("_room_notes")
+    if not isinstance(rnotes, Mapping):
+        return ""
+    for title, body in rnotes.items():
+        tnorm = normalize_dom_text(title)
+        if any(skip in tnorm for skip in ("ngăn thẻ", "hộp kho", "ổ kho", "cận cảnh", "chi tiết")):
+            continue
+        txt = str(body or "").strip()
+        if txt:
+            return txt[:500]
+    for body in rnotes.values():
+        txt = str(body or "").strip()
+        if txt:
+            return txt[:500]
+    return ""
+
+
 def _attach_missing_cashier_field(snapshot: Snapshot, action: dict[str, Any]) -> dict[str, Any]:
     """Bổ sung khóa ngữ nghĩa `field` cho hành động LLM trên biểu mẫu Máy thu ngân khi nhãn bị đổi tên ở đề ẩn."""
     if action.get("field"):
@@ -190,6 +230,16 @@ def _attach_missing_cashier_field(snapshot: Snapshot, action: dict[str, Any]) ->
     ]
     stamp_sel, recv_box, amt_box, pay_btn = _locate_cashier_controls(inner_inputs, inner_btns)
     if stamp_sel is None:
+        # Hộp 2 nút sự cố sau Submit (không có ô nhập) -> tự gắn field="pay" nếu LLM bấm nút thử lại
+        if (
+            not inner_inputs
+            and action.get("type") == "click_ref"
+            and item in inner_btns
+            and _RETRY_BTN_RE.search(str(item.get("name") or ""))
+        ):
+            out = dict(action)
+            out["field"] = "pay"
+            return out
         return action
     out = dict(action)
     if item is stamp_sel:
@@ -307,21 +357,21 @@ def _mechanical_fast_path(
         ):
             return _click_dict(inner_btns[0], "thao tác duy nhất trong cận cảnh")
 
-        # 3d. Hộp 2 nút sự cố sau Submit (không có ô nhập, đã có quyết định verify_outcome) -> chọn đúng nút ($0)
+        # 3d. Hộp 2 nút sự cố sau Submit (không có ô nhập, đã có quyết định verify_outcome) -> chỉ chọn tự động khi nhận diện rõ ít nhất 1 nút
         last_dec = str(ctx.get("last_submit_decision") or "").strip().upper()
         if not inner_inputs and submit_count >= 1 and len(inner_btns) == 2 and last_dec in ("PROCEED_TO_OTP", "RETRY_SUBMIT_ONCE"):
+            pro_matches = [b for b in inner_btns if _PROCEED_BTN_RE.search(str(b.get("name") or ""))]
+            ret_matches = [b for b in inner_btns if _RETRY_BTN_RE.search(str(b.get("name") or ""))]
             if last_dec == "PROCEED_TO_OTP":
-                proceed_btn = next((b for b in inner_btns if _PROCEED_BTN_RE.search(str(b.get("name") or ""))), None)
-                if proceed_btn is None:
-                    proceed_btn = next((b for b in inner_btns if not _RETRY_BTN_RE.search(str(b.get("name") or ""))), None)
+                proceed_btn = pro_matches[0] if len(pro_matches) == 1 else (
+                    next((b for b in inner_btns if b is not ret_matches[0]), None) if len(ret_matches) == 1 else None
+                )
                 if proceed_btn is not None:
                     return _click_dict(proceed_btn, "Sổ xác nhận PAID -> sang OTP")
             else:
-                retry_btn = next((b for b in inner_btns if _RETRY_BTN_RE.search(str(b.get("name") or ""))), None)
-                if retry_btn is None:
-                    pro = [b for b in inner_btns if _PROCEED_BTN_RE.search(str(b.get("name") or ""))]
-                    if len(pro) == 1:
-                        retry_btn = next(b for b in inner_btns if b is not pro[0])
+                retry_btn = ret_matches[0] if len(ret_matches) == 1 else (
+                    next((b for b in inner_btns if b is not pro_matches[0]), None) if len(pro_matches) == 1 else None
+                )
                 if retry_btn is not None:
                     return _click_dict(retry_btn, "Sổ chưa PAID -> thử lại 1 lần", field="pay")
 
@@ -489,10 +539,14 @@ def run_agent_step(
             raise
 
     action = _extract_valid_action(resp)
-    # Chặn LLM gọi nhầm visual_triage_shelf khi trên trang chưa có kệ ảnh (tránh VISION_FAILED)
-    if action is not None and action.get("type") == "visual_triage_shelf" and not route.get("use_visual_decision"):
-        content_err = "visual_triage_shelf bị gọi khi chưa có kệ ảnh trên trang (use_visual_decision=false)"
-        action = None
+    # Chặn tuyệt đối LLM gọi nhầm visual_triage_shelf khi chưa bật đèn kệ ảnh (tránh NO_SHELF_IMAGES / VISION_FAILED)
+    if action is not None and action.get("type") == "visual_triage_shelf":
+        if not route.get("use_visual_decision"):
+            return _redirect_premature_vision(snapshot)
+        if not str(action.get("query") or "").strip():
+            q = _fallback_vision_query(ctx.get("memory") or {})
+            if q:
+                action["query"] = q
     if action is not None:
         return _attach_missing_cashier_field(snapshot, action)
 
@@ -509,11 +563,18 @@ def run_agent_step(
             user_text=repair_prompt,
             model=model,
             reasoning_effort="none",
-            max_output_tokens=800,
+            max_output_tokens=1000,
             temperature=0.0,
             send_image=False,
         )
     except Exception:  # noqa: BLE001
         return None
     action2 = _extract_valid_action(resp2)
+    if action2 is not None and action2.get("type") == "visual_triage_shelf":
+        if not route.get("use_visual_decision"):
+            return _redirect_premature_vision(snapshot)
+        if not str(action2.get("query") or "").strip():
+            q = _fallback_vision_query(ctx.get("memory") or {})
+            if q:
+                action2["query"] = q
     return _attach_missing_cashier_field(snapshot, action2) if action2 is not None else None
