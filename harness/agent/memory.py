@@ -233,6 +233,7 @@ def update_memory(
         memory["_vision_issued"] = 0
         memory["_vision_retry_mark"] = 0
         memory["_lock_fail_codes"] = []
+        memory["_premature_close_n"] = 0
     close_ref = next(
         (r for r in refs if isinstance(r, Mapping) and _CLOSE_BTN_RE.match(str(r.get("name") or ""))),
         None,

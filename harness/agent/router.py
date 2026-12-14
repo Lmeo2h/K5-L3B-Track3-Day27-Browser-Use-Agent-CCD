@@ -253,13 +253,21 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     # - M3 có trường `aria_invalid` đa lựa chọn (`wallet_source`) cần chọn chính xác theo cảnh báo!
     is_m2_alert = has_alert and combobox_count >= 1 and textbox_count == 0
     late_room = int(ctx.get("step_index") or 0) > 45
+    # Phòng khí áp: kim đồng hồ ẩm (aria-hidden, chỉ hiện qua ảnh) quay SAU khi chọn package
+    # -> mọi route suy luận trong phòng này cần screenshot để đọc độ ẩm cho quy chế ngăn tủ.
+    # Nhận diện không cần tên: combobox KHÔNG chứa option LC-xx + 0 textbox = trạm khí áp (đề ẩn đổi tên vẫn bắt được).
+    chamber_like = combobox_count >= 1 and textbox_count == 0 and not any(
+        r.get("role") == "combobox" and any(_STAMP_OPT_RE.search(str(o or "")) for o in (r.get("options") or []))
+        for r in refs
+    )
+    m2_needs_image = context_id == "khi_ap" or is_m2_alert or chamber_like
     if failures >= 2 or gate_blocks >= 2 or repeat_cnt >= 3 or is_m2_alert or has_aria_invalid or late_room:
         return {
             "model": "gemini-3.8-flash",
             "reasoning_effort": "low",
             "max_output_tokens": 2500,
             "temperature": 0.0,
-            "send_image": False,
+            "send_image": m2_needs_image,
             "use_visual_decision": False,
             "context_id": context_id,
             "subgoal": "suy luận chuyên sâu để giải quy chế khó, trường aria_invalid hoặc phá vòng lặp",
@@ -286,7 +294,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "reasoning_effort": "low",
             "max_output_tokens": 2000,
             "temperature": 0.0,
-            "send_image": False,
+            "send_image": m2_needs_image,
             "use_visual_decision": False,
             "context_id": context_id,
             "subgoal": "suy luận quy chế, chọn trường hoặc xử lý cảnh báo chính xác",

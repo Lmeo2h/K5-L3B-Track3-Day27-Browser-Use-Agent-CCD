@@ -399,6 +399,10 @@ def _mechanical_fast_path(
                 if str(p.get("name") or "").strip().lower() not in rnotes_keys
             ]
             if len(room_props) >= 2 and len(other_docs_read) < 2 and unread_props:
+                close_n = int(memory.get("_premature_close_n") or 0)
+                if close_n >= 6:
+                    return None  # guard đã ép đóng quá nhiều lần -> nhận diện tài liệu có thể sai trên đề ẩn, nhường LLM
+                memory["_premature_close_n"] = close_n + 1
                 return _click_dict(close_btn, "chưa đọc đủ hồ sơ và quy chế -> đóng trạm điều khiển")
 
         # 3b. Cận cảnh Ổ khóa 3 bánh số -> xoay đúng mã đã biết rồi mở chốt ($0); dừng nhường LLM nếu đã có cảnh báo lỗi!

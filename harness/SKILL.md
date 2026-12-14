@@ -17,6 +17,7 @@ Mở trạm kiểm thẻ → điền đúng `<label>`: `member_id`, `{{VAULT_PAS
 ## [CONTEXT: khi_ap]
 1. Đọc ĐỦ cả **Hồ sơ vật phẩm** và **Bảng quy chế** của đúng phiên này (kiểm tra MỌI điều kiện/ngoại lệ trong `<room_context>`, không dùng luật cũ).
 2. Mở trạm điều khiển → chọn đúng bao gói & ngăn tủ theo quy chế hiện tại → bấm nút xác nhận đúng `region` kích hoạt mở khóa (TUYỆT ĐỐI tránh vùng Hủy/Đổi ấn bản/Quay lại/Về kho).
+3. Sau khi chọn bao gói, kim đồng hồ ẩm trên trạm sẽ quay — nếu quy chế có điều kiện theo độ ẩm, NHÌN ảnh chụp màn hình để đọc góc kim rồi mới chọn ngăn tủ; không đoán mò.
 
 ## [CONTEXT: thu_ngan]
 1. Đóng hộp thoại (nếu có) → **BẮT BUỘC mở Khay ví thành viên TRƯỚC** nếu `<verified_facts>` chưa có `wallet_receiver` & `deposit_amount` → sau đó mới mở Máy thu ngân.
