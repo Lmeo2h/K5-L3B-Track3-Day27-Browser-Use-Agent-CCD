@@ -15,16 +15,16 @@ def observe_page(page: Any, seq: int) -> Snapshot:
     snap_id = f"s{seq}"
 
     raw: dict[str, Any] = {}
-    for attempt in range(4):
+    for attempt in range(15):
         wait_dom_settled(page, quiet_ms=150, timeout_ms=5000)
         raw = collect_raw(page, snap_id)
         busy = bool(raw.get("busy"))
         pending = int(raw.get("pending_fetch") or 0)
         if not busy and pending == 0:
             break
-        if attempt < 3:
+        if attempt < 14:
             try:
-                page.wait_for_timeout(120)
+                page.wait_for_timeout(200)
             except Exception:  # noqa: BLE001
                 break
 

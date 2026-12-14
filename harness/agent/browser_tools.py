@@ -5,7 +5,7 @@ import re
 from typing import Any, Callable, Mapping
 
 from harness.runtime.agent_dom import ref_handle, ref_state
-from harness.runtime.memory_schema import ensure_memory_structure, values_match
+from harness.runtime.memory_schema import ensure_memory_structure, normalize_dom_text, values_match
 from harness.runtime.types import Action, ExecuteResult, RefItem, Snapshot, StepContext, SubmitDecision
 
 _STAMP_RE = re.compile(r"^LC-\d+$", re.IGNORECASE)
@@ -130,7 +130,21 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
         if act_type == "fill_ref":
             el.fill(str(action.get("value", "")), timeout=3000)
         elif act_type == "select_ref":
-            el.select_option(label=str(action.get("value", "")), timeout=3000)
+            want_val = str(action.get("value", "")).strip()
+            try:
+                el.select_option(label=want_val, timeout=3000)
+            except Exception:  # noqa: BLE001
+                # Khớp mềm theo nhãn option đã chuẩn hóa Unicode hoặc theo thuộc tính value
+                opts = [str(o) for o in (item.get("options") or []) if str(o).strip()]
+                want_norm = normalize_dom_text(want_val)
+                exact_norm = [o for o in opts if normalize_dom_text(o) == want_norm]
+                sub_norm = [o for o in opts if want_norm and want_norm in normalize_dom_text(o)]
+                if len(exact_norm) == 1:
+                    el.select_option(label=exact_norm[0], timeout=3000)
+                elif len(sub_norm) == 1:
+                    el.select_option(label=sub_norm[0], timeout=3000)
+                else:
+                    el.select_option(value=want_val, timeout=3000)
         elif act_type == "check_ref":
             el.check(timeout=3000)
         else:
@@ -167,9 +181,20 @@ def verify_outcome(
             "reason": "trang đã chuyển sang khung xác thực OTP (one-time-code)",
         }
 
-    # 2. Phân loại thông báo qua công cụ triage của hạ tầng
+    # 2. Phân loại thông báo qua công cụ triage của hạ tầng + đối chiếu cấu trúc DOM WAI-ARIA
     triage_fn = tools.get("triage")
     category = str(triage_fn(banner) if callable(triage_fn) else "AMBIGUOUS_COMMIT").strip().upper()
+
+    has_aria_invalid = any(isinstance(r, Mapping) and bool(r.get("aria_invalid")) for r in refs)
+    has_form_inputs = any(
+        isinstance(r, Mapping) and r.get("role") in ("combobox", "textbox")
+        for r in refs
+    )
+    if has_aria_invalid and has_form_inputs and category != "FIXABLE_FORM_ERROR":
+        category = "FIXABLE_FORM_ERROR"
+    if not has_form_inputs and category == "TRANSIENT_NOT_ACCEPTED":
+        # Hộp 2 nút sự cố không có ô nhập -> bắt buộc kiểm Sổ 5 cột để tuyệt đối không gây V_DUP
+        category = "AMBIGUOUS_COMMIT"
 
     if category == "AUTH_HANDOFF_REQUIRED":
         _record_ledger_decision(memory, "REQUIRE_HANDOFF", step)

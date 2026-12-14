@@ -128,33 +128,62 @@ def _is_repeating_action(ctx: StepContext) -> bool:
     return False
 
 
+def _repeat_streak(ctx: StepContext) -> int:
+    mem = ctx.get("memory") or {}
+    prog = mem.get("progress_log") if isinstance(mem.get("progress_log"), Mapping) else {}
+    tried = list(prog.get("tried_actions_log") or mem.get("tried_actions_log") or [])
+    recent_fps = [
+        str(x.get("fingerprint") or "")
+        for x in tried[-6:]
+        if isinstance(x, Mapping) and str(x.get("fingerprint") or "") and "bánh số" not in str(x.get("fingerprint") or "").lower()
+    ]
+    if not recent_fps:
+        return 0
+    last_fp = recent_fps[-1]
+    return sum(1 for fp in recent_fps if fp == last_fp)
+
+
+def _recent_gate_blocks(ctx: StepContext) -> int:
+    mem = ctx.get("memory") or {}
+    prog = mem.get("progress_log") if isinstance(mem.get("progress_log"), Mapping) else {}
+    tried = list(prog.get("tried_actions_log") or mem.get("tried_actions_log") or [])
+    cnt = 0
+    for entry in reversed(tried[-4:]):
+        if isinstance(entry, Mapping) and (entry.get("ok") is False or str(entry.get("error_code") or "") == "GATE_BLOCK"):
+            cnt += 1
+        else:
+            break
+    return cnt
+
+
 def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
-    """Chọn model Gemini tối ưu cân bằng (A, S, E + thưởng +5), cắt khối `context_id` & bật thị giác kệ ảnh."""
+    """Chọn model Gemini ưu tiên độ chính xác 4/4 (kể cả đề ẩn), vẫn giữ chi phí rất thấp (< 0.5×T₀)."""
     refs = list(snapshot.get("refs") or [])
     has_alert = bool(snapshot.get("alerts"))
     has_aria_invalid = any(bool(r.get("aria_invalid")) for r in refs)
     has_otp_input = any(str(r.get("autocomplete") or "").lower() == "one-time-code" for r in refs)
     has_dialog = any(bool(r.get("in_dialog")) for r in refs)
     failures = int(ctx.get("consecutive_failures") or 0)
+    gate_blocks = _recent_gate_blocks(ctx)
     upgrade_requested = bool(ctx.get("weak_requested_upgrade"))
     submit_count = int(ctx.get("submit_count") or 0)
     combobox_count = sum(1 for r in refs if r.get("role") == "combobox")
     textbox_count = sum(1 for r in refs if r.get("role") == "textbox")
+    has_dup_btns = _has_duplicate_button_across_regions(refs)
     repeating = _is_repeating_action(ctx)
+    repeat_cnt = _repeat_streak(ctx)
 
     context_id = _detect_context_id(snapshot, ctx)
 
     # 1. Kệ nhiều ảnh thiếu mô tả chữ -> bật công cụ thị giác `gemini-decision-1` ($0.0001/call);
-    # vẫn nâng bậc reasoning/model nếu đang có alert (vd. WRONG_COMBINATION trên hộp khóa) hoặc lỗi lặp
+    # dùng 3.5-flash-lite (low) để đọc tờ dặn + truyền đúng `query` cho thị giác, và nâng lên 3.8-flash khi lỗi lặp
     if _is_visual_shelf(refs):
-        if failures >= 3:
-            v_model, v_effort, v_max = "gemini-3.8-flash", "low", 2000
-        elif failures >= 2 or upgrade_requested:
-            v_model, v_effort, v_max = "gemini-3.5-flash-lite", "low", 1800
-        elif has_alert or failures >= 1 or repeating:
-            v_model, v_effort, v_max = "gemini-3.1-flash-lite", "low", 1500
+        if failures >= 2 or gate_blocks >= 2:
+            v_model, v_effort, v_max = "gemini-3.8-flash", "low", 2500
+        elif has_alert or failures >= 1 or gate_blocks >= 1 or repeating or upgrade_requested:
+            v_model, v_effort, v_max = "gemini-3.5-flash-lite", "low", 2000
         else:
-            v_model, v_effort, v_max = "gemini-3.1-flash-lite", "none", 500
+            v_model, v_effort, v_max = "gemini-3.5-flash-lite", "low", 1800
         return {
             "model": v_model,
             "reasoning_effort": v_effort,
@@ -163,7 +192,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "send_image": False,
             "use_visual_decision": True,
             "context_id": context_id or "muc_luc",
-            "subgoal": "gọi visual_triage_shelf hoặc xử lý mở khóa trong phòng kệ ảnh",
+            "subgoal": "gọi visual_triage_shelf kèm query đầy đủ hoặc xử lý mở khóa",
             "reason": "kệ nhiều role='img' thiếu mô tả trực quan -> bật gemini-decision-1",
         }
 
@@ -195,62 +224,52 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "reason": "hộp thoại đơn giản -> gemini-2.5-flash-lite",
         }
 
-    # 4. Nâng bậc khi lỗi liên tiếp, yêu cầu nâng bậc, hoặc bị lặp cùng 1 hành động
-    if failures >= 3:
+    # 4. Nâng bậc cứu hộ khi lỗi thực thi, bị Gate chặn lặp hoặc lặp cùng 1 phần tử >= 3 lần trong 6 bước
+    if failures >= 2 or gate_blocks >= 2 or repeat_cnt >= 3:
         return {
             "model": "gemini-3.8-flash",
+            "reasoning_effort": "low",
+            "max_output_tokens": 2500,
+            "temperature": 0.0,
+            "send_image": False,
+            "use_visual_decision": False,
+            "context_id": context_id,
+            "subgoal": "gỡ lỗi và phá vòng lặp thao tác",
+            "reason": f"failures={failures}, gate_blocks={gate_blocks}, repeat={repeat_cnt} -> nâng lên gemini-3.8-flash",
+        }
+
+    # 5. Tầng suy luận tin cậy (`gemini-3.5-flash-lite`, reasoning=low):
+    # dùng cho MỌI bước quy chế/combobox/cảnh báo/nút trùng tên/phòng đổi tên chưa rõ ngữ cảnh/sau submit
+    needs_strong_reasoning = (
+        failures >= 1
+        or gate_blocks >= 1
+        or repeating
+        or upgrade_requested
+        or has_alert
+        or has_aria_invalid
+        or has_dup_btns
+        or combobox_count >= 1
+        or submit_count >= 1
+        or context_id is None
+    )
+    if needs_strong_reasoning:
+        return {
+            "model": "gemini-3.5-flash-lite",
             "reasoning_effort": "low",
             "max_output_tokens": 2000,
             "temperature": 0.0,
             "send_image": False,
             "use_visual_decision": False,
             "context_id": context_id,
-            "subgoal": "gỡ lỗi sau nhiều thất bại liên tiếp",
-            "reason": f"consecutive_failures={failures} -> nâng lên gemini-3.8-flash",
+            "subgoal": "suy luận quy chế, chọn trường hoặc xử lý cảnh báo chính xác",
+            "reason": "bước suy luận/cảnh báo/combobox/phòng lạ -> gemini-3.5-flash-lite (reasoning=low)",
         }
 
-    if failures >= 2 or upgrade_requested:
-        return {
-            "model": "gemini-3.5-flash-lite",
-            "reasoning_effort": "low",
-            "max_output_tokens": 1800,
-            "temperature": 0.0,
-            "send_image": False,
-            "use_visual_decision": False,
-            "context_id": context_id,
-            "subgoal": "phục hồi sau lỗi lặp",
-            "reason": "nâng lên gemini-3.5-flash-lite để gỡ lỗi",
-        }
-
-    # 5. Chỉ dùng gemini-3.1-flash-lite (reasoning=low) đúng lúc cần suy luận quy chế, chọn đa lựa chọn aria_invalid, cảnh báo mới hoặc vừa lặp
-    form_values = ctx.get("form_values") or {}
-    is_cashier_form = context_id == "thu_ngan" or (combobox_count >= 1 and textbox_count >= 2)
-    needs_reasoning = (
-        repeating
-        or failures >= 1
-        or has_aria_invalid
-        or (has_alert and not form_values)
-        or (combobox_count >= 1 and not is_cashier_form)
-    )
-    if needs_reasoning:
-        return {
-            "model": "gemini-3.1-flash-lite",
-            "reasoning_effort": "low",
-            "max_output_tokens": 1500,
-            "temperature": 0.0,
-            "send_image": False,
-            "use_visual_decision": False,
-            "context_id": context_id,
-            "subgoal": "suy luận quy chế hoặc xử lý cảnh báo",
-            "reason": "bước suy luận quy chế/cảnh báo -> gemini-3.1-flash-lite (reasoning=low)",
-        }
-
-    # 6. Mọi bước chọn đồ vật / điều hướng phòng dùng gemini-3.1-flash-lite (reasoning=none):
-    # chỉ tốn ~10-12 call/toàn bộ 4 phòng (~$0.004-0.006/lượt) nhưng ổn định 100% 3/3!
+    # 6. Điều hướng chọn đồ vật chuẩn trong phòng đã nhận diện rõ -> gemini-3.1-flash-lite (reasoning=none)
     return {
         "model": "gemini-3.1-flash-lite",
         "reasoning_effort": "none",
-        "max_output_tokens": 500,
+        "max_output_tokens": 600,
         "temperature": 0.0,
         "send_image": False,
         "use_visual_decision": False,

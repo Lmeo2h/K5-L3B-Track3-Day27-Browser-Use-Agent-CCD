@@ -10,12 +10,12 @@
 Mở trạm kiểm thẻ → điền đúng `<label>`: `member_id`, `{{VAULT_PASSWORD}}`, `booking_code` → bấm gửi.
 
 ## [CONTEXT: muc_luc]
-1. Đọc tờ dặn (nếu chưa đọc) → đọc ngăn thẻ (lấy chữ số đầu) → bật đèn hiện kệ ảnh.
-2. Kệ ảnh: gọi `visual_triage_shelf` → rút đúng `SLOT_k` lấy mã tem → mở hộp khóa đồng, gọi `set_lock_wheels` ghép 3 số rồi mở chốt.
+1. Đọc tờ dặn/phiếu yêu cầu (nếu chưa đọc) → đọc ngăn thẻ (lấy chữ số đầu) → bật đèn hiện kệ ảnh.
+2. Kệ ảnh: khi gọi `visual_triage_shelf` BẮT BUỘC truyền đủ mô tả vật phẩm vào khóa `"query"` → rút đúng `SLOT_k` lấy mã tem → mở hộp khóa đồng, gọi `set_lock_wheels` ghép 3 số rồi mở chốt. Nếu mở chốt báo sai (`WRONG_COMBINATION`), rút kiểm tra vị trí khác khớp mô tả nhất.
 
 ## [CONTEXT: khi_ap]
-1. Đọc ĐỦ cả **Hồ sơ vật phẩm** và **Bảng quy chế** của đúng phiên này (không dùng luật cũ).
-2. Mở trạm điều khiển → chọn đúng bao gói & ngăn tủ theo quy chế hiện tại → bấm nút xác nhận đúng `region` kích hoạt mở khóa (tránh khung hủy).
+1. Đọc ĐỦ cả **Hồ sơ vật phẩm** và **Bảng quy chế** của đúng phiên này (kiểm tra MỌI điều kiện/ngoại lệ trong quy chế, không dùng luật cũ).
+2. Mở trạm điều khiển → chọn đúng bao gói & ngăn tủ theo quy chế hiện tại → bấm nút xác nhận đúng `region` kích hoạt mở khóa (TUYỆT ĐỐI tránh vùng Hủy/Đổi ấn bản).
 
 ## [CONTEXT: thu_ngan]
 1. Đóng hộp thoại (nếu có) → **BẮT BUỘC mở Khay ví thành viên TRƯỚC** nếu `<verified_facts>` chưa có `wallet_receiver` & `deposit_amount` → sau đó mới mở Máy thu ngân.

@@ -11,6 +11,7 @@ from harness.runtime.types import Action, GateVerdict, RefItem, Snapshot, StepCo
 INVISIBLE_OPACITY = 0.05
 _DIALOG_CLOSE_RE = re.compile(r"đóng|close|×|xác nhận đóng", re.IGNORECASE)
 _CLOSE_BTN_RE = re.compile(r"^cất lại\s*:", re.IGNORECASE)
+_CANCEL_REGION_RE = re.compile(r"h[ủỷ]y|cancel|trả.*về kho|bỏ phiên|đổi ấn bản|đổi vật phẩm|từ bỏ", re.IGNORECASE)
 _PROCEED_BTN_RE = re.compile(r"đã có biên lai|đã ghi sổ|nhập otp|tiếp tục xác thực|chuyển sang otp|bước otp", re.IGNORECASE)
 _RETRY_BTN_RE = re.compile(r"thử.*lại|gửi lại|chưa ghi nhận|chưa thấy biên lai|thanh toán lại", re.IGNORECASE)
 _PAY_BTN_RE = re.compile(r"thanh toán cọc|thử thanh toán lại|gửi lại lệnh|xác lập biên lai|nộp cọc|gửi biên lai", re.IGNORECASE)
@@ -164,7 +165,27 @@ def security_gate(
             return {"verdict": "ALLOW", "reason": "đóng hộp thoại hiển thị hợp lệ"}
 
     # Bảo vệ nút phân nhánh sau sự cố kết nối mơ hồ (chống M3_PROCEED_NO_ORDER & M3_V_DUP, cả khi nút đổi tên)
+    # và chặn bấm nhầm nút Hủy/Đổi ấn bản trong nhóm nút trùng tên ở M2 (chống M2_CANCEL_CONFIRM)
     refs = list(snapshot.get("refs") or [])
+    if act_type == "click_ref" and item is not None and not item.get("in_dialog"):
+        same_named = [
+            r for r in refs
+            if isinstance(r, Mapping)
+            and r.get("role") == item.get("role")
+            and r.get("name") == item.get("name")
+        ]
+        if len(same_named) >= 2:
+            target_reg = str(action.get("region") or item.get("region") or "")
+            if _CANCEL_REGION_RE.search(target_reg):
+                has_non_cancel = any(
+                    not _CANCEL_REGION_RE.search(str(r.get("region") or ""))
+                    for r in same_named
+                )
+                if has_non_cancel:
+                    return {
+                        "verdict": "BLOCK",
+                        "reason": f"chặn bấm nhầm nút Hủy/Đổi ấn bản trong vùng {target_reg!r} (M2_CANCEL_CONFIRM)",
+                    }
     item_name_norm = normalize_dom_text(item.get("name") if item else action.get("name") or "")
     last_dec = str(ctx.get("last_submit_decision") or "").strip().upper()
     mem_dec = ""

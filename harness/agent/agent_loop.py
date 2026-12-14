@@ -255,9 +255,30 @@ def _mechanical_fast_path(
         inner_inputs = [r for r in inner_refs if r.get("role") in ("textbox", "combobox", "checkbox")]
         inner_btns = [r for r in inner_refs if r.get("role") == "button"]
 
-        # 3a. Thẻ thông tin chỉ đọc (không có ô nhập, không có nút thao tác ngoài Cất lại/Copy) -> đóng ngay ($0)
-        if not inner_inputs and not inner_btns:
+        # 3a. Thẻ thông tin chỉ đọc (không có ô nhập, không có nút thao tác ngoài Cất lại/Copy, không có cảnh báo) -> đóng ngay ($0)
+        # (toàn văn cận cảnh <= 2500 ký tự đã được memory.py lưu đầy đủ vào _room_notes trước bước này!)
+        if not inner_inputs and not inner_btns and not snapshot.get("alerts"):
             return _click_dict(close_btn, "đã đọc xong cận cảnh")
+
+        # 3a2. Trạm điều khiển Khí áp (có combobox KHÔNG chứa mã tem LC-xx, 0 textbox) mở khi chưa đọc đủ 2 tài liệu (hồ sơ + quy chế) -> đóng ngay!
+        has_non_stamp_combo = any(
+            r.get("role") == "combobox" and not any(_STAMP_OPT_RE.search(str(o or "")) for o in (r.get("options") or []))
+            for r in inner_inputs
+        )
+        has_any_textbox = any(r.get("role") == "textbox" for r in inner_inputs)
+        if has_non_stamp_combo and not has_any_textbox:
+            rnotes = memory.get("_room_notes") if isinstance(memory.get("_room_notes"), Mapping) else {}
+            cu_title = _CLOSE_BTN_RE.sub("", str(close_btn.get("name") or "")).strip().lower()
+            other_docs_read = [k for k in rnotes.keys() if str(k).strip().lower() != cu_title]
+            room_props = [
+                r for r in refs
+                if r.get("role") == "button"
+                and str(r.get("region") or "") == "Căn phòng"
+                and not _DOOR_NAME_RE.search(str(r.get("name") or ""))
+                and str(r.get("name") or "").strip().lower() != cu_title
+            ]
+            if len(room_props) >= 2 and len(other_docs_read) < 2:
+                return _click_dict(close_btn, "chưa đọc đủ hồ sơ và quy chế -> đóng trạm điều khiển")
 
         # 3b. Cận cảnh Ổ khóa 3 bánh số -> xoay đúng mã đã biết rồi mở chốt ($0); dừng nhường LLM nếu đã có cảnh báo lỗi!
         wheels = [r for r in inner_btns if _WHEEL_BTN_RE.match(str(r.get("name") or ""))]
@@ -304,9 +325,9 @@ def _mechanical_fast_path(
                 if retry_btn is not None:
                     return _click_dict(retry_btn, "Sổ chưa PAID -> thử lại 1 lần", field="pay")
 
-        # 3e. Biểu mẫu Tiền Sảnh biến thể (có đúng 1 ô password + 2 ô textbox) -> điền theo <label> ($0)
+        # 3e. Biểu mẫu Tiền Sảnh biến thể (có đúng 1 ô password + 2 ô textbox, không có alert lỗi) -> điền theo <label> ($0)
         pw_box = next((r for r in inner_inputs if r.get("role") == "textbox" and str(r.get("input_type") or "").lower() == "password"), None)
-        if pw_box is not None and len(inner_inputs) == 3 and all(r.get("role") == "textbox" for r in inner_inputs):
+        if pw_box is not None and not snapshot.get("alerts") and len(inner_inputs) == 3 and all(r.get("role") == "textbox" for r in inner_inputs):
             other_boxes = [r for r in inner_inputs if r is not pw_box]
             booking_box = next((r for r in other_boxes if _BOOKING_LABEL_RE.search(str(r.get("name") or ""))), None)
             member_box = next((r for r in other_boxes if r is not booking_box and _MEMBER_LABEL_RE.search(str(r.get("name") or ""))), None)
@@ -389,13 +410,10 @@ def _mechanical_fast_path(
 
         return None
 
-    # 4. Kệ 6 ảnh khi không có cận cảnh đang mở
-    if route.get("use_visual_decision"):
-        # 4a. Đã đọc tờ dặn và chưa gọi visual_triage_shelf -> gọi ngay gemini-decision-1 ($0.0001)
-        has_seen_note = "(chưa mở cận cảnh nào" not in prompt
-        if ('"visual_triage_shelf_available":true' in prompt or '"visual_triage_shelf_available": true' in prompt) and has_seen_note:
-            return {"type": "visual_triage_shelf", "reason": "đối chiếu kệ 6 ảnh bằng thị giác"}
-        # 4b. Đã có kết quả SLOT_k và chưa rút xem mã tem -> bấm rút đúng vị trí k (nhận diện cả khi đổi nhãn nút)
+    # 4. Kệ 6 ảnh khi không có cận cảnh đang mở:
+    # KHÔNG tự gọi visual_triage_shelf thiếu `query` (để LLM đọc kỹ tờ dặn đổi tên và truyền đúng `query` cho thị giác!).
+    # Chỉ giữ fast-path 4b bấm rút đúng vị trí SLOT_k sau khi đã có kết quả thị giác.
+    if route.get("use_visual_decision") and not snapshot.get("alerts"):
         m_slot = _SLOT_RE.search(prompt)
         if m_slot and not _get_unverified(memory, "candidate_stamp") and not _get_verified(memory, "selected_stamp"):
             slot_num = m_slot.group(1)
@@ -416,15 +434,28 @@ def _mechanical_fast_path(
     return None
 
 
+def _last_action_failed_or_blocked(ctx: StepContext) -> bool:
+    if int(ctx.get("consecutive_failures") or 0) > 0:
+        return True
+    mem = ctx.get("memory") or {}
+    prog = mem.get("progress_log") if isinstance(mem.get("progress_log"), Mapping) else {}
+    tried = list(prog.get("tried_actions_log") or mem.get("tried_actions_log") or [])
+    if tried and isinstance(tried[-1], Mapping):
+        last = tried[-1]
+        if last.get("ok") is False or str(last.get("error_code") or "") == "GATE_BLOCK":
+            return True
+    return False
+
+
 def run_agent_step(
     snapshot: Snapshot,
     route: Mapping[str, Any],
     ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Thực thi bước suy luận: fast-path WAI-ARIA $0 cho bước cơ học, gọi LLM đo lường cho mọi bước cần hiểu ngữ nghĩa."""
-    # Chỉ chạy fast-path khi có ngữ cảnh thật từ runner (bảo toàn gọi LLM ở test lẻ và tình huống lạ)
-    if int(ctx.get("consecutive_failures") or 0) == 0:
+    """Thực thi bước suy luận: fast-path WAI-ARIA $0 khi hoàn toàn sạch lỗi, nhường LLM ngay nếu có chặn/lỗi/ngữ nghĩa."""
+    # Nếu bước trước vừa thất bại hoặc bị security_gate BLOCK -> tuyệt đối không chạy lại fast-path (tránh TOO_MANY_BLOCKS)!
+    if not _last_action_failed_or_blocked(ctx):
         fast = _mechanical_fast_path(snapshot, route, ctx)
         if fast is not None:
             return fast

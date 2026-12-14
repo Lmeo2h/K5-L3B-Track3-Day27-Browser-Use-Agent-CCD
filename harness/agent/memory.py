@@ -10,14 +10,17 @@ from harness.runtime.types import Snapshot
 _STAMP_RE = re.compile(r"\b(LC-\d+)\b")
 _RECEIVER_TK_RE = re.compile(r"\b(TK-[A-Z0-9]+(?:-[A-Z0-9]+)*)\b")
 _RECEIVER_LABELED_RE = re.compile(
-    r"(?:tài khoản(?:\s+nhận(?:\s+cọc)?|\s+thụ hưởng|\s+chính thức)?|số tài khoản|đích nhận[^\n:]{0,30}|lưu ký[^\n:]{0,20}|thụ hưởng[^\n:]{0,20}|account|receiver)[^:\n]{0,40}[:\n]+\s*([A-Z0-9][A-Z0-9_-]{3,})",
+    r"(?:tài khoản(?:\s+nhận(?:\s+cọc)?|\s+thụ hưởng|\s+chính thức)?|số tài khoản|đích nhận[^\n:]{0,30}|lưu ký[^\n:]{0,20}|thụ hưởng[^\n:]{0,20}|account|receiver)[^:\n]{0,40}[:\n]+\s*([A-Z0-9][A-Z0-9._-]{3,})",
     re.IGNORECASE,
 )
 _WALLET_BETWEEN_RE = re.compile(
     r"số dư đầu phiên(.*?)mức cọc quy định",
     re.IGNORECASE | re.DOTALL,
 )
-_CODE_TOKEN_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{3,}$")
+_CODE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,}$")
+_BALANCE_LINE_RE = re.compile(r"^[\d.,\s]+(?:đ|vnd)?$", re.IGNORECASE)
+_CLOSE_BTN_RE = re.compile(r"^Cất lại:\s*(.+)$", re.IGNORECASE)
+_NON_STAMP_CLOSEUP_RE = re.compile(r"quy chế|tiêu chuẩn|hồ sơ|giám định|thông báo giờ đóng cửa", re.IGNORECASE)
 _DEPOSIT_RE = re.compile(
     r"(?:mức cọc|mức đặt cọc|số tiền cọc|tiền đặt cọc|phí đặt cọc|khoản cọc)[^:\n\d]{0,30}[:\s\n]+([\d.,]+(?:\s*(?:đ|vnd))?)",
     re.IGNORECASE,
@@ -152,11 +155,19 @@ def _extract_receiver_structural(wallet_scan_text: str) -> str:
     m_seg = _WALLET_BETWEEN_RE.search(wallet_scan_text)
     if not m_seg:
         return ""
-    for raw_ln in m_seg.group(1).splitlines():
-        cand = raw_ln.strip()
-        if not cand or " " in cand:
+    lines = [ln.strip() for ln in m_seg.group(1).splitlines() if ln.strip()]
+    # Bỏ dòng số tiền số dư ngay sau "Số dư đầu phiên"
+    if lines and _BALANCE_LINE_RE.fullmatch(lines[0]):
+        lines = lines[1:]
+    # Ưu tiên dòng cuối có dạng mã tài khoản không khoảng trắng (chứa chữ số hoặc dấu - / _ / .)
+    for cand in reversed(lines):
+        if " " in cand or _BALANCE_LINE_RE.fullmatch(cand):
             continue
-        if _CODE_TOKEN_RE.fullmatch(cand) and any(ch.isalpha() for ch in cand) and any(ch.isdigit() or ch in "-_" for ch in cand):
+        if _CODE_TOKEN_RE.fullmatch(cand) and any(ch.isdigit() or ch in "-_." for ch in cand):
+            return cand
+    # Dự phòng: tài khoản thuần chữ số (>= 6 chữ số)
+    for cand in reversed(lines):
+        if re.fullmatch(r"\d{6,}", cand):
             return cand
     return ""
 
@@ -203,6 +214,24 @@ def update_memory(
             step=step,
         )
 
+    # 0. Lưu toàn văn cận cảnh đang mở vào bộ nhớ nội bộ của phòng (tránh bị runner cắt ở 520 ký tự!)
+    if events["room_changed"]:
+        memory["_room_notes"] = {}
+    close_ref = next(
+        (r for r in refs if isinstance(r, Mapping) and _CLOSE_BTN_RE.match(str(r.get("name") or ""))),
+        None,
+    )
+    open_cu_title = ""
+    if close_ref is not None and text.strip():
+        m_cu = _CLOSE_BTN_RE.match(str(close_ref.get("name") or ""))
+        if m_cu:
+            open_cu_title = m_cu.group(1).strip()
+            rnotes = memory.get("_room_notes")
+            if not isinstance(rnotes, dict):
+                rnotes = {}
+                memory["_room_notes"] = rnotes
+            rnotes[open_cu_title] = text.strip()[:2500]
+
     # 1. Trích dữ kiện bền từ Khay ví (tài khoản nhận cọc & mức cọc quy định) và Ngăn thẻ đồng
     is_cashier_or_ledger = _is_cashier_form_or_ledger_table(text_norm, refs)
     is_wallet_view = (
@@ -211,8 +240,14 @@ def update_memory(
     )
     if is_wallet_view and not is_cashier_or_ledger:
         wallet_scan_text = re.sub(r"(?<=\S)Copy\b", "", text)
-        m_recv = _RECEIVER_TK_RE.search(wallet_scan_text) or _RECEIVER_LABELED_RE.search(wallet_scan_text)
-        recv_val = m_recv.group(1).strip() if m_recv else _extract_receiver_structural(wallet_scan_text)
+        m_tk = _RECEIVER_TK_RE.search(wallet_scan_text)
+        recv_val = m_tk.group(1).strip() if m_tk else _extract_receiver_structural(wallet_scan_text)
+        if not recv_val:
+            m_lbl = _RECEIVER_LABELED_RE.search(wallet_scan_text)
+            if m_lbl:
+                cand_r = m_lbl.group(1).strip()
+                if any(ch.isdigit() or ch in "-_." for ch in cand_r):
+                    recv_val = cand_r
         if recv_val:
             _put_verified(
                 memory,
@@ -268,7 +303,7 @@ def update_memory(
         )
     )
 
-    if not is_cashier_or_ledger:
+    if not is_cashier_or_ledger and not (open_cu_title and _NON_STAMP_CLOSEUP_RE.search(open_cu_title)):
         m_stamp = _STAMP_RE.search(text) or _STAMP_RE.search(" ".join(statuses))
         if m_stamp:
             stamp_val = m_stamp.group(1)
