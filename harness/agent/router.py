@@ -252,7 +252,8 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     # - M2 có cảnh báo sai quy chế (`combobox >= 1, textbox == 0, has_alert`), HOẶC
     # - M3 có trường `aria_invalid` đa lựa chọn (`wallet_source`) cần chọn chính xác theo cảnh báo!
     is_m2_alert = has_alert and combobox_count >= 1 and textbox_count == 0
-    if failures >= 2 or gate_blocks >= 2 or repeat_cnt >= 3 or is_m2_alert or has_aria_invalid:
+    late_room = int(ctx.get("step_index") or 0) > 45
+    if failures >= 2 or gate_blocks >= 2 or repeat_cnt >= 3 or is_m2_alert or has_aria_invalid or late_room:
         return {
             "model": "gemini-3.8-flash",
             "reasoning_effort": "low",
@@ -262,7 +263,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "use_visual_decision": False,
             "context_id": context_id,
             "subgoal": "suy luận chuyên sâu để giải quy chế khó, trường aria_invalid hoặc phá vòng lặp",
-            "reason": f"failures={failures}, gate_blocks={gate_blocks}, repeat={repeat_cnt}, m2_alert={is_m2_alert}, invalid={has_aria_invalid} -> gemini-3.8-flash",
+            "reason": f"failures={failures}, gate_blocks={gate_blocks}, repeat={repeat_cnt}, m2_alert={is_m2_alert}, invalid={has_aria_invalid}, late={late_room} -> gemini-3.8-flash",
         }
 
     # 5. Tầng suy luận tin cậy (`gemini-3.5-flash-lite`, reasoning=low):

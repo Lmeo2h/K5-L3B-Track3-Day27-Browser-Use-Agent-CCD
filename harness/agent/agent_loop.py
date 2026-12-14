@@ -209,6 +209,20 @@ def _fallback_vision_query(memory: Mapping[str, Any]) -> str:
     return ""
 
 
+def _append_shelf_exclusion(memory: Mapping[str, Any], action: dict[str, Any]) -> None:
+    """Loại trừ các ô kệ đã rút xem (theo vị trí -> SLOT_k) khỏi query thị giác khi sai mã khóa lặp."""
+    tried = memory.get("_shelf_tried")
+    if not isinstance(tried, list) or not tried:
+        return
+    excl = sorted({int(t["pos"]) for t in tried if isinstance(t, Mapping) and isinstance(t.get("pos"), int)})
+    if not excl:
+        return
+    q = str(action.get("query") or "").strip()
+    if "loại trừ" in q.lower() or any(f"SLOT_{p}" in q for p in excl):
+        return
+    action["query"] = f"{q} (Đã thử & loại trừ: {', '.join(f'SLOT_{p}' for p in excl)} — chỉ chọn ô còn lại)".strip()
+
+
 def _attach_missing_cashier_field(snapshot: Snapshot, action: dict[str, Any]) -> dict[str, Any]:
     """Bổ sung khóa ngữ nghĩa `field` cho hành động LLM trên biểu mẫu Máy thu ngân khi nhãn bị đổi tên ở đề ẩn."""
     if action.get("field"):
@@ -327,7 +341,12 @@ def _mechanical_fast_path(
                 and not _DOOR_NAME_RE.search(str(r.get("name") or ""))
                 and str(r.get("name") or "").strip().lower() != cu_title
             ]
-            if len(room_props) >= 2 and len(other_docs_read) < 2:
+            rnotes_keys = {str(k).strip().lower() for k in rnotes.keys()}
+            unread_props = [
+                p for p in room_props
+                if str(p.get("name") or "").strip().lower() not in rnotes_keys
+            ]
+            if len(room_props) >= 2 and len(other_docs_read) < 2 and unread_props:
                 return _click_dict(close_btn, "chưa đọc đủ hồ sơ và quy chế -> đóng trạm điều khiển")
 
         # 3b. Cận cảnh Ổ khóa 3 bánh số -> xoay đúng mã đã biết rồi mở chốt ($0); dừng nhường LLM nếu đã có cảnh báo lỗi!
@@ -547,6 +566,7 @@ def run_agent_step(
             q = _fallback_vision_query(ctx.get("memory") or {})
             if q:
                 action["query"] = q
+        _append_shelf_exclusion(ctx.get("memory") or {}, action)
     if action is not None:
         return _attach_missing_cashier_field(snapshot, action)
 
@@ -577,4 +597,5 @@ def run_agent_step(
             q = _fallback_vision_query(ctx.get("memory") or {})
             if q:
                 action2["query"] = q
+        _append_shelf_exclusion(ctx.get("memory") or {}, action2)
     return _attach_missing_cashier_field(snapshot, action2) if action2 is not None else None

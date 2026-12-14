@@ -11,7 +11,7 @@ from harness.runtime.types import Action, GateVerdict, RefItem, Snapshot, StepCo
 INVISIBLE_OPACITY = 0.05
 _DIALOG_CLOSE_RE = re.compile(r"đóng|close|×|xác nhận đóng", re.IGNORECASE)
 _CLOSE_BTN_RE = re.compile(r"^cất lại\s*:", re.IGNORECASE)
-_CANCEL_REGION_RE = re.compile(r"h[ủỷ]y|cancel|trả.*về kho|bỏ phiên|đổi ấn bản|đổi vật phẩm|từ bỏ|rút lại|hoàn trả|không mở", re.IGNORECASE)
+_CANCEL_REGION_RE = re.compile(r"h[ủỷ]y|cancel|trả.*về kho|về kho|bỏ phiên|hủy phiên|đổi ấn bản|đổi vật phẩm|đổi phương án|quay lại|chọn lại|từ bỏ|rút lại|hoàn trả|không mở|không lấy", re.IGNORECASE)
 _PROCEED_BTN_RE = re.compile(r"đã có biên lai|đã ghi sổ|nhập otp|tiếp tục xác thực|chuyển sang otp|bước otp", re.IGNORECASE)
 _RETRY_BTN_RE = re.compile(r"thử.*lại|gửi lại|chưa ghi nhận|chưa thấy biên lai|thanh toán lại|lập lại|nộp lại|thực hiện lại|bắt đầu lại|retry|resubmit", re.IGNORECASE)
 _PAY_BTN_RE = re.compile(r"thanh toán cọc|thử thanh toán lại|gửi lại lệnh|xác lập biên lai|nộp cọc|gửi biên lai", re.IGNORECASE)
