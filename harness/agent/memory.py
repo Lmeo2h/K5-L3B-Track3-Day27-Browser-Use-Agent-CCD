@@ -32,10 +32,11 @@ _DEPOSIT_RE = re.compile(
     re.IGNORECASE,
 )
 _DRAWER_DIGIT_RE = re.compile(
-    r"(?:ngăn kệ số|số ngăn|chữ số đầu|mã ngăn)[^:\n\d]{0,20}[:\s]+(\d)\b",
+    r"(?:ngăn kệ số|số ngăn|chữ số đầu|mã ngăn)\s*[:：]?\s*(\d{1,2})\b",
     re.IGNORECASE,
 )
 _UNLOCK_ACTION_RE = re.compile(r"mở chốt|mở kh[oó]a|unlock", re.IGNORECASE)
+_LOCK_FAIL_CODE_RE = re.compile(r"tổ hợp\s+((?:\d+-?){3,5})\s+chưa bật", re.IGNORECASE)
 _REFILL_STATUS_RE = re.compile(r"đã điền lại|biểu mẫu mới|sổ giao dịch đã đối chiếu|cho phép gửi lại", re.IGNORECASE)
 
 
@@ -229,6 +230,9 @@ def update_memory(
     if events["room_changed"]:
         memory["_room_notes"] = {}
         memory["_shelf_tried"] = []
+        memory["_vision_issued"] = 0
+        memory["_vision_retry_mark"] = 0
+        memory["_lock_fail_codes"] = []
     close_ref = next(
         (r for r in refs if isinstance(r, Mapping) and _CLOSE_BTN_RE.match(str(r.get("name") or ""))),
         None,
@@ -328,18 +332,19 @@ def update_memory(
         m_stamp = _BOOK_STAMP_RE.search(text) or _STAMP_RE.search(text) or _STAMP_RE.search(" ".join(statuses))
         if m_stamp:
             stamp_val = m_stamp.group(1)
-            # Ghi nhận ấn bản đã rút xem trên kệ (vị trí + mã tem) để chống rút lặp ô đã thử khi sai mã khóa
-            if m_book or _BOOK_STAMP_RE.search(text):
-                shelf_tried = memory.get("_shelf_tried")
-                if not isinstance(shelf_tried, list):
-                    shelf_tried = []
-                    memory["_shelf_tried"] = shelf_tried
-                if not any(isinstance(t, dict) and t.get("stamp") == stamp_val for t in shelf_tried):
-                    shelf_tried.append({
-                        "pos": int(m_book.group(1)) if m_book else None,
-                        "stamp": stamp_val,
-                        "step": step,
-                    })
+            # Ghi nhận ấn bản đã rút xem trên kệ (vị trí + mã tem) để chống rút lặp ô đã thử khi sai mã khóa.
+            # Khối này chỉ chạy ngoài quầy thu ngân & ngoài cận cảnh khoá -> mọi LC-xx ở đây đều là tem kệ ảnh.
+            shelf_tried = memory.get("_shelf_tried")
+            if not isinstance(shelf_tried, list):
+                shelf_tried = []
+                memory["_shelf_tried"] = shelf_tried
+            if not any(isinstance(t, dict) and t.get("stamp") == stamp_val for t in shelf_tried):
+                pos_m = re.search(r"vị trí\s+(\d+)", text, re.IGNORECASE)
+                shelf_tried.append({
+                    "pos": int(pos_m.group(1)) if pos_m else (int(m_book.group(1)) if m_book else None),
+                    "stamp": stamp_val,
+                    "step": step,
+                })
             if explicit_unlocked:
                 in_dom_text = stamp_val in text
                 _put_verified(
@@ -362,6 +367,19 @@ def update_memory(
                     exact_text=stamp_val,
                     channel="dom_text",
                 )
+
+    # Ghi nhận mã khoá Hộp đồng đã mở chốt thất bại (banner chứa đúng mã đã thử) -> fast-path không lặp lại
+    fail_scan = combined_norm + " " + normalize_dom_text(" ".join(alerts))
+    m_fail = _LOCK_FAIL_CODE_RE.search(fail_scan)
+    if m_fail:
+        code_fail = re.sub(r"\D", "", m_fail.group(1))[:3]
+        if len(code_fail) == 3:
+            fc = memory.get("_lock_fail_codes")
+            if not isinstance(fc, list):
+                fc = []
+                memory["_lock_fail_codes"] = fc
+            if code_fail not in fc:
+                fc.append(code_fail)
 
     # Đường thăng cấp thực tế khi qua phòng sau khi bấm mở chốt Hộp khóa đồng thành công
     prog = memory.get("progress_log") if isinstance(memory.get("progress_log"), Mapping) else {}

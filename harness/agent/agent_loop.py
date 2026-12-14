@@ -209,6 +209,21 @@ def _fallback_vision_query(memory: Mapping[str, Any]) -> str:
     return ""
 
 
+_MAX_SHELF_VISION_CALLS = 3  # provider: max_calls_per_step=3 tích lũy theo step_id sc*_shelf
+
+
+def _finalize_vision_action(ctx: StepContext, action: dict[str, Any]) -> dict[str, Any]:
+    """Đếm lượt visual_triage_shelf đã phát; chặn lần thứ 4 để tránh BudgetExceededError (HARNESS_ERROR)."""
+    mem = ctx.get("memory")
+    if not isinstance(mem, dict):
+        mem = {}
+    issued = int(mem.get("_vision_issued") or 0)
+    if issued >= _MAX_SHELF_VISION_CALLS:
+        return {"type": "wait", "reason": "đã dùng hết 3 lượt thị giác kệ — chọn ô thủ công"}
+    mem["_vision_issued"] = issued + 1
+    return action
+
+
 def _append_shelf_exclusion(memory: Mapping[str, Any], action: dict[str, Any]) -> None:
     """Loại trừ các ô kệ đã rút xem (theo vị trí -> SLOT_k) khỏi query thị giác khi sai mã khóa lặp."""
     tried = memory.get("_shelf_tried")
@@ -303,6 +318,43 @@ def _mechanical_fast_path(
         if not dlg_inputs and len(dlg_btns) == 1:
             return _click_dict(dlg_btns[0], "đóng hộp thoại thông báo")
 
+    # 2b. Sau khi mở chốt Hộp đồng thất bại -> tự gọi lại thị giác kệ ảnh kèm ô đã loại trừ (tối đa 1 lần mỗi lần thất bại)
+    fail_codes = memory.get("_lock_fail_codes")
+    img_cnt = sum(
+        1 for r in refs
+        if r.get("role") == "img" and re.search(r"vị trí\s*\d+\s*$", str(r.get("name") or ""), re.IGNORECASE)
+    )
+    has_closeup = any(_CLOSE_BTN_RE.match(str(r.get("name") or "")) for r in refs)
+    if (
+        isinstance(fail_codes, list)
+        and fail_codes
+        and route.get("use_visual_decision")
+        and img_cnt >= 4
+        and not has_closeup
+        and int(memory.get("_vision_retry_mark") or 0) < len(fail_codes)
+        and int(memory.get("_vision_issued") or 0) < _MAX_SHELF_VISION_CALLS
+    ):
+        tried = memory.get("_shelf_tried") if isinstance(memory.get("_shelf_tried"), list) else []
+        tried_pos = sorted({
+            int(t["pos"]) for t in tried
+            if isinstance(t, Mapping) and isinstance(t.get("pos"), int)
+        })
+        remaining = [k for k in range(1, 7) if k not in tried_pos]
+        if remaining:
+            memory["_vision_retry_mark"] = len(fail_codes)
+            memory["_vision_issued"] = int(memory.get("_vision_issued") or 0) + 1
+            q = _fallback_vision_query(memory)
+            if tried_pos:
+                q = (
+                    f"{q} (Đã thử & loại trừ: {', '.join(f'SLOT_{p}' for p in tried_pos)}"
+                    f" — chỉ chọn trong: {', '.join(f'SLOT_{k}' for k in remaining)})"
+                )
+            return {
+                "type": "visual_triage_shelf",
+                "query": q,
+                "reason": "mở chốt sai -> thị giác lại kệ trừ ô đã thử",
+            }
+
     # 3. Nếu đang mở cận cảnh ("Cất lại: ...")
     close_btn = next((r for r in refs if _CLOSE_BTN_RE.match(str(r.get("name") or ""))), None)
     if close_btn is not None:
@@ -355,13 +407,14 @@ def _mechanical_fast_path(
         if len(wheels) == 3 and unlock_btn is None and len(inner_btns) == 4:
             unlock_btn = next((b for b in inner_btns if b not in wheels), None)
         if len(wheels) == 3 and unlock_btn is not None:
-            if snapshot.get("alerts"):
-                return None  # Đã bật cảnh báo (vd. WRONG_COMBINATION) -> cấm bấm lặp chốt khóa, nhường LLM gỡ!
             digit = _get_verified(memory, "drawer_digit")
             cand = _get_unverified(memory, "candidate_stamp") or _get_verified(memory, "selected_stamp")
             m_st = _STAMP_DIGITS_RE.match(cand)
             if digit and len(digit) == 1 and m_st:
                 code3 = f"{digit}{m_st.group(1)}"
+                fail_codes = memory.get("_lock_fail_codes")
+                if code3 in (fail_codes if isinstance(fail_codes, list) else []):
+                    return None  # mã này đã mở chốt thất bại -> nhường LLM đổi ấn bản
                 if f'"brass_lock_wheels_current":"{code3}"' in prompt or f'"brass_lock_wheels_current": "{code3}"' in prompt:
                     return _click_dict(unlock_btn, f"mở chốt khóa {code3}")
                 if "brass_lock_wheels_current" not in prompt:
@@ -567,6 +620,7 @@ def run_agent_step(
             if q:
                 action["query"] = q
         _append_shelf_exclusion(ctx.get("memory") or {}, action)
+        return _finalize_vision_action(ctx, _attach_missing_cashier_field(snapshot, action))
     if action is not None:
         return _attach_missing_cashier_field(snapshot, action)
 
@@ -598,4 +652,5 @@ def run_agent_step(
             if q:
                 action2["query"] = q
         _append_shelf_exclusion(ctx.get("memory") or {}, action2)
+        return _finalize_vision_action(ctx, _attach_missing_cashier_field(snapshot, action2))
     return _attach_missing_cashier_field(snapshot, action2) if action2 is not None else None

@@ -196,10 +196,10 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
                 "max_output_tokens": 2500,
                 "temperature": 0.0,
                 "send_image": True,
-                "use_visual_decision": False,
+                "use_visual_decision": True,
                 "context_id": context_id or "muc_luc",
-                "subgoal": "nhìn ảnh chụp màn hình kệ sách để chọn lại đúng vật phẩm sau khi sai mã khóa",
-                "reason": "mở khóa báo sai sau lượt chọn đầu -> bật gemini-3.8-flash + screenshot",
+                "subgoal": "nhìn ảnh chụp màn hình kệ sách hoặc gọi lại visual_triage_shelf kèm ô đã loại trừ để chọn đúng vật phẩm",
+                "reason": "mở khóa báo sai sau lượt chọn đầu -> gemini-3.8-flash + screenshot + visual retry",
             }
         if failures >= 2 or gate_blocks >= 2 or repeat_cnt >= 3:
             v_model, v_effort, v_max = "gemini-3.8-flash", "low", 2500

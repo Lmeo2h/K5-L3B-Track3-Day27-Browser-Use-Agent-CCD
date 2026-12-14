@@ -12,7 +12,7 @@ Mở trạm kiểm thẻ → điền đúng `<label>`: `member_id`, `{{VAULT_PAS
 
 ## [CONTEXT: muc_luc]
 1. Đọc tờ dặn/phiếu yêu cầu (nếu chưa đọc) → đọc ngăn thẻ (lấy chữ số đầu) → bật đèn hiện kệ ảnh.
-2. Kệ ảnh: khi gọi `visual_triage_shelf` BẮT BUỘC truyền đủ mô tả vật phẩm vào khóa `"query"` → rút đúng `SLOT_k` lấy mã tem → mở hộp khóa đồng, gọi `set_lock_wheels` ghép 3 số rồi mở chốt. Nếu mở chốt báo sai (`WRONG_COMBINATION`): KHÔNG gọi lại `visual_triage_shelf`; đóng hộp khóa, quan sát trực tiếp ảnh chụp màn hình kệ sách và lịch sử phòng để rút đúng 1 ô CHƯA thử khớp mô tả nhất.
+2. Kệ ảnh: khi gọi `visual_triage_shelf` BẮT BUỘC truyền đủ mô tả vật phẩm vào khóa `"query"` → rút đúng `SLOT_k` lấy mã tem → mở hộp khóa đồng. Mở chốt: TUYỆT ĐỐI dùng `set_lock_wheels` với `code` = chữ số ngăn thẻ + 2 số cuối mã tem — CẤM bấm `Bánh số` thủ công. Nếu mở chốt báo sai (`WRONG_COMBINATION`/banner "chưa bật được chốt"): đóng hộp khóa, đối chiếu `[KỆ ẢNH ĐÃ RÚT XEM]` → kéo đúng 1 ô CHƯA thử khớp mô tả nhất → mở lại hộp khóa; lặp tới khi hết 6 ô, không nhập lại mã đã thất bại.
 
 ## [CONTEXT: khi_ap]
 1. Đọc ĐỦ cả **Hồ sơ vật phẩm** và **Bảng quy chế** của đúng phiên này (kiểm tra MỌI điều kiện/ngoại lệ trong `<room_context>`, không dùng luật cũ).
