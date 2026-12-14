@@ -339,7 +339,20 @@ def _trim_room_context(prompt: str, form_note: str) -> str:
     if end == -1:
         return prompt
     hist_body = prompt[start + len(marker):end].strip()
-    lines = [ln for ln in hist_body.splitlines() if ln.strip()]
+    raw_lines = [ln for ln in hist_body.splitlines() if ln.strip()]
+    # Gom các dòng xoay bánh số liên tiếp để không đẩy trôi lịch sử các ô kệ / đồ vật đã mở
+    lines: list[str] = []
+    wheel_count = 0
+    for ln in raw_lines:
+        if "Bánh số " in ln and ": tăng" in ln:
+            wheel_count += 1
+            continue
+        if wheel_count > 0:
+            lines.append(f"✓ ĐÃ CHẠY: xoay bánh số khóa ({wheel_count} lượt)")
+            wheel_count = 0
+        lines.append(ln)
+    if wheel_count > 0:
+        lines.append(f"✓ ĐÃ CHẠY: xoay bánh số khóa ({wheel_count} lượt)")
     if len(lines) > _MAX_HISTORY_LINES:
         lines = lines[-_MAX_HISTORY_LINES:]
     if form_note:
