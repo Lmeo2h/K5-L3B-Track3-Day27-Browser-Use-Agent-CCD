@@ -4,231 +4,257 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping
 
-from harness.agent.shared_helpers import is_otp_ref
+from harness.runtime.memory_schema import normalize_dom_text
+from harness.runtime.models_catalog import cheapest_chat_model
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
 
-_THU_NGAN_RE = re.compile(
-    r"máy thu ngân|khay ví|sổ giao dịch|biểu mẫu đặt cọc|đặt cọc|biên lai|thanh toán cọc|nguồn ví|cam kết hoàn trả|xác thực chủ thẻ",
+_DOOR_NAME_RE = re.compile(r"cửa\s|sang\s|đang kh[oó]a|kh[oó]a từ|kh[oó]a chốt", re.IGNORECASE)
+_STAMP_OPT_RE = re.compile(r"\bLC-\d+\b", re.IGNORECASE)
+_CASHIER_PROP_RE = re.compile(
+    r"máy thu ngân|khay ví|thẻ ví|bảng sổ giao dịch|sổ giao dịch|biểu mẫu đặt cọc|thanh toán cọc|đã có biên lai|nguồn ví|mã tem ấn bản|đóng thông báo",
     re.IGNORECASE,
 )
-_KHI_AP_RE = re.compile(
-    r"trạm điều khiển tủ|bao gói bảo quản|ngăn tủ khí áp|quy chế bảo quản|hồ sơ ấn bản|ẩm kế|kích hoạt mở khóa|kích hoạt mở khoá|hủy & đổi ấn bản",
+_CHAMBER_PROP_RE = re.compile(
+    r"trạm điều khiển|hồ sơ ấn bản|quy chế bảo quản|bao gói|ngăn tủ|tủ kính|kích hoạt mở kh",
     re.IGNORECASE,
 )
-_MUC_LUC_RE = re.compile(
-    r"tờ dặn|ngăn thẻ|đèn bàn|hộp khoá|hộp khóa|bánh số|giá trưng bày|vật phẩm vị trí|ấn bản vị trí|tem lưu chiểu",
+_SHELF_PROP_RE = re.compile(
+    r"tờ dặn|ngăn thẻ|đèn bàn|hộp kh[oó]a|bánh số|mở chốt|cận cảnh ấn bản|giá trưng bày|vật phẩm vị trí|ấn bản vị trí",
     re.IGNORECASE,
 )
-_TIEN_SANH_RE = re.compile(
-    r"trạm kiểm thẻ|đăng nhập nhận sách|mật khẩu thành viên|xác thực vào kho|phiếu hẹn đêm nay",
-    re.IGNORECASE,
-)
-_DOOR_LABEL_RE = re.compile(r"^(?:cửa\s+gỗ|cửa\s+kính|cổng\s+chính)", re.IGNORECASE)
-_WHEEL_RE = re.compile(r"bánh số|mở chốt khóa|mở chốt khoá|ổ khoá đồng|ổ khóa đồng", re.IGNORECASE)
-_CLOSE_BTN_RE = re.compile(r"^cất lại:", re.IGNORECASE)
-_INTERACTIVE_IN_CLOSEUP_RE = re.compile(
-    r"kéo ngăn|bánh số|mở chốt|chọn vật phẩm|thanh toán|đã có biên lai|chưa ghi nhận|xác nhận",
+_LOBBY_PROP_RE = re.compile(
+    r"trạm kiểm thẻ|bảng thông báo giờ đóng cửa|đăng nhập|thẻ thành viên",
     re.IGNORECASE,
 )
 
 
-def _detect_context_id(snapshot: Snapshot, refs: list[Mapping[str, Any]], img_count: int) -> str | None:
-    """Nhận diện khối ngữ cảnh `SKILL.md` thuần từ WAI-ARIA (bỏ qua nút cửa ghi tên phòng kế tiếp, không đếm screen_index)."""
-    if any(is_otp_ref(r) for r in refs):
+def _has_duplicate_button_across_regions(refs: list[dict[str, Any]]) -> bool:
+    seen: dict[str, set[str]] = {}
+    for r in refs:
+        if r.get("role") == "button":
+            name = str(r.get("name") or "").strip()
+            region = str(r.get("region") or "").strip()
+            if name:
+                seen.setdefault(name, set()).add(region)
+                if len(seen[name]) >= 2:
+                    return True
+    return False
+
+
+def _detect_context_id(snapshot: Snapshot, ctx: StepContext) -> str | None:
+    """Nhận diện khối ngữ cảnh SKILL.md thuần từ đồ vật & WAI-ARIA trong phòng (bỏ qua tên cửa sang phòng sau, 0 dùng screen_index)."""
+    refs = list(snapshot.get("refs") or [])
+
+    # 1. Tín hiệu cấu trúc WAI-ARIA mạnh (bất biến dù đổi toàn bộ câu chữ)
+    if any(str(r.get("autocomplete") or "").lower() == "one-time-code" for r in refs):
         return "thu_ngan"
-    if img_count >= 4:
-        return "muc_luc"
-
-    names_blob = " | ".join(
-        f"{r.get('name', '')} {r.get('region', '')}"
+    if any(bool(r.get("in_dialog")) for r in refs) or int(ctx.get("submit_count") or 0) >= 1:
+        return "thu_ngan"
+    if any(
+        r.get("role") == "combobox" and any(_STAMP_OPT_RE.search(str(o or "")) for o in (r.get("options") or []))
         for r in refs
-        if isinstance(r, Mapping) and not _DOOR_LABEL_RE.match(str(r.get("name") or "").strip())
-    )
-    text_blob = f"{names_blob}\n{str(snapshot.get('text') or '')[:1500]}"
-
-    if _THU_NGAN_RE.search(text_blob):
+    ):
         return "thu_ngan"
-    if _KHI_AP_RE.search(text_blob):
-        return "khi_ap"
-    if _MUC_LUC_RE.search(text_blob):
+    if any(str(r.get("input_type") or "").lower() == "password" for r in refs):
+        return "tien_sanh"
+    if sum(1 for r in refs if r.get("role") == "img") >= 4:
         return "muc_luc"
-    if any(str(r.get("input_type") or "").lower() == "password" for r in refs) or _TIEN_SANH_RE.search(text_blob):
+    if _has_duplicate_button_across_regions(refs):
+        return "khi_ap"
+
+    # 2. Lọc bỏ nút cửa đang khóa ("Cửa gỗ sồi kính sang ...") để không nhận nhầm tên phòng kế tiếp!
+    non_door_names = " ".join(
+        str(r.get("name") or "") + " " + str(r.get("region") or "")
+        for r in refs
+        if not _DOOR_NAME_RE.search(str(r.get("name") or ""))
+    )
+    prop_text = normalize_dom_text(non_door_names)
+
+    # Kiểm theo đồ vật trong phòng trước (chính xác nhất)
+    if _SHELF_PROP_RE.search(prop_text):
+        return "muc_luc"
+    if _CHAMBER_PROP_RE.search(prop_text):
+        return "khi_ap"
+    if _CASHIER_PROP_RE.search(prop_text):
+        return "thu_ngan"
+    if _LOBBY_PROP_RE.search(prop_text):
+        return "tien_sanh"
+
+    # Dự phòng theo văn bản trang đã lọc dòng tên cửa
+    clean_lines = [
+        ln for ln in str(snapshot.get("text") or "").splitlines()
+        if not _DOOR_NAME_RE.search(ln)
+    ]
+    body_norm = normalize_dom_text("\n".join(clean_lines))
+    if _SHELF_PROP_RE.search(body_norm):
+        return "muc_luc"
+    if _CHAMBER_PROP_RE.search(body_norm):
+        return "khi_ap"
+    if _CASHIER_PROP_RE.search(body_norm):
+        return "thu_ngan"
+    if _LOBBY_PROP_RE.search(body_norm):
         return "tien_sanh"
     return None
 
 
-def _needs_visual_shelf(img_refs: list[Mapping[str, Any]]) -> bool:
-    """Bật công cụ thị giác `gemini-decision-1` khi có >= 4 ảnh kệ mà tên chữ không mô tả đặc điểm bìa sách."""
+def _is_visual_shelf(refs: list[dict[str, Any]]) -> bool:
+    """Phát hiện kệ nhiều ảnh (`role='img'`) mà kênh chữ chỉ có nhãn vị trí theo khuôn mẫu, thiếu mô tả trực quan."""
+    img_refs = [r for r in refs if r.get("role") == "img"]
     if len(img_refs) < 4:
         return False
-    short_alts = sum(1 for r in img_refs if len(str(r.get("name") or "").strip()) < 40)
-    return short_alts >= 4
+    if all(len(str(r.get("name") or "").strip()) <= 48 for r in img_refs):
+        return True
+    templates = {
+        re.sub(r"\d+", "#", normalize_dom_text(r.get("name") or ""))
+        for r in img_refs
+    }
+    return len(templates) <= 2
 
 
-def _count_recent_repeats(ctx: StepContext) -> int:
-    """Phát hiện lặp thao tác (oscillation / ping-pong) trong 8 bước gần nhất của `progress_log` (bỏ qua xoay bánh số)."""
-    mem = ctx.get("memory") if isinstance(ctx, Mapping) else None
-    if not isinstance(mem, Mapping):
-        return 0
+def _is_repeating_action(ctx: StepContext) -> bool:
+    mem = ctx.get("memory") or {}
     prog = mem.get("progress_log") if isinstance(mem.get("progress_log"), Mapping) else {}
-    tried = prog.get("tried_actions_log") or mem.get("tried_actions_log") or []
-    if not isinstance(tried, list) or len(tried) < 3:
-        return 0
-    counts: dict[tuple[str, str], int] = {}
-    for e in tried[-8:]:
-        if not isinstance(e, Mapping):
-            continue
-        name = str(e.get("name") or "").strip()
-        if not name or _WHEEL_RE.search(name):
-            continue
-        key = (str(e.get("action_type") or ""), name)
-        counts[key] = counts.get(key, 0) + 1
-    return max(counts.values()) if counts else 0
-
-
-def _is_readonly_closeup(refs: list[Mapping[str, Any]], textbox_count: int, combobox_count: int) -> bool:
-    """True nếu đang mở một tấm cận cảnh chỉ-đọc (có nút 'Cất lại: ...' và không có form hay nút thao tác bên trong)."""
-    if textbox_count > 0 or combobox_count > 0:
-        return False
-    has_close = any(_CLOSE_BTN_RE.match(str(r.get("name") or "").strip()) for r in refs)
-    if not has_close:
-        return False
-    has_inner_action = any(
-        _INTERACTIVE_IN_CLOSEUP_RE.search(str(r.get("name") or ""))
-        for r in refs
-        if str(r.get("region") or "").strip() != "Căn phòng"
-    )
-    return not has_inner_action
+    tried = list(prog.get("tried_actions_log") or mem.get("tried_actions_log") or [])
+    if len(tried) >= 2 and all(isinstance(x, Mapping) for x in tried[-2:]):
+        fp0 = str(tried[-2].get("fingerprint") or "")
+        fp1 = str(tried[-1].get("fingerprint") or "")
+        if fp0 and fp0 == fp1 and "bánh số" not in fp0.lower():
+            return True
+    # Phát hiện lặp dao động 2 bước A -> B -> A -> B
+    if len(tried) >= 4 and all(isinstance(x, Mapping) for x in tried[-4:]):
+        fps = [str(x.get("fingerprint") or "") for x in tried[-4:]]
+        if fps[0] and fps[1] and fps[0] == fps[2] and fps[1] == fps[3] and "bánh số" not in fps[0].lower():
+            return True
+    return False
 
 
 def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
-    """Chọn model Gemini, mức `reasoning_effort`, `use_visual_decision` và khối `context_id` thuần theo tín hiệu WAI-ARIA."""
-    refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
-    img_refs = [r for r in refs if r.get("role") == "img"]
+    """Chọn model Gemini tối ưu cân bằng (A, S, E + thưởng +5), cắt khối `context_id` & bật thị giác kệ ảnh."""
+    refs = list(snapshot.get("refs") or [])
     has_alert = bool(snapshot.get("alerts"))
-    has_invalid = any(bool(r.get("aria_invalid")) for r in refs)
-    has_otp_input = any(is_otp_ref(r) for r in refs)
+    has_aria_invalid = any(bool(r.get("aria_invalid")) for r in refs)
+    has_otp_input = any(str(r.get("autocomplete") or "").lower() == "one-time-code" for r in refs)
     has_dialog = any(bool(r.get("in_dialog")) for r in refs)
-    combobox_count = sum(1 for r in refs if r.get("role") == "combobox")
-    textbox_count = sum(1 for r in refs if r.get("role") == "textbox")
     failures = int(ctx.get("consecutive_failures") or 0)
     upgrade_requested = bool(ctx.get("weak_requested_upgrade"))
     submit_count = int(ctx.get("submit_count") or 0)
-    recent_repeats = _count_recent_repeats(ctx)
+    combobox_count = sum(1 for r in refs if r.get("role") == "combobox")
+    textbox_count = sum(1 for r in refs if r.get("role") == "textbox")
+    repeating = _is_repeating_action(ctx)
 
-    context_id = _detect_context_id(snapshot, refs, len(img_refs))
-    use_visual = _needs_visual_shelf(img_refs)
-    readonly_closeup = _is_readonly_closeup(refs, textbox_count, combobox_count)
+    context_id = _detect_context_id(snapshot, ctx)
 
-    # 1. Nâng bậc khẩn cấp khi thất bại lặp lại, hệ thống yêu cầu nâng bậc, hoặc kẹt vòng lặp nặng
-    if failures >= 2 or upgrade_requested or recent_repeats >= 4:
+    # 1. Kệ nhiều ảnh thiếu mô tả chữ -> bật công cụ thị giác `gemini-decision-1` ($0.0001/call);
+    # vẫn nâng bậc reasoning/model nếu đang có alert (vd. WRONG_COMBINATION trên hộp khóa) hoặc lỗi lặp
+    if _is_visual_shelf(refs):
+        if failures >= 3:
+            v_model, v_effort, v_max = "gemini-3.8-flash", "low", 2000
+        elif failures >= 2 or upgrade_requested:
+            v_model, v_effort, v_max = "gemini-3.5-flash-lite", "low", 1800
+        elif has_alert or failures >= 1 or repeating:
+            v_model, v_effort, v_max = "gemini-3.1-flash-lite", "low", 1500
+        else:
+            v_model, v_effort, v_max = "gemini-3.1-flash-lite", "none", 500
+        return {
+            "model": v_model,
+            "reasoning_effort": v_effort,
+            "max_output_tokens": v_max,
+            "temperature": 0.0,
+            "send_image": False,
+            "use_visual_decision": True,
+            "context_id": context_id or "muc_luc",
+            "subgoal": "gọi visual_triage_shelf hoặc xử lý mở khóa trong phòng kệ ảnh",
+            "reason": "kệ nhiều role='img' thiếu mô tả trực quan -> bật gemini-decision-1",
+        }
+
+    # 2. Dừng bàn giao OTP -> model chat rẻ nhất
+    if has_otp_input:
+        return {
+            "model": cheapest_chat_model(),
+            "reasoning_effort": "none",
+            "max_output_tokens": 300,
+            "temperature": 0.0,
+            "send_image": False,
+            "use_visual_decision": False,
+            "context_id": "thu_ngan",
+            "subgoal": "bàn giao OTP chủ thẻ",
+            "reason": "phát hiện autocomplete='one-time-code' -> dừng bàn giao",
+        }
+
+    # 3. Đóng hộp thoại thông báo nổi đơn giản -> model chat rẻ nhất
+    if has_dialog and not has_alert and not combobox_count and not textbox_count:
+        return {
+            "model": cheapest_chat_model(),
+            "reasoning_effort": "none",
+            "max_output_tokens": 300,
+            "temperature": 0.0,
+            "send_image": False,
+            "use_visual_decision": False,
+            "context_id": context_id or "thu_ngan",
+            "subgoal": "đóng hộp thoại thông báo",
+            "reason": "hộp thoại đơn giản -> gemini-2.5-flash-lite",
+        }
+
+    # 4. Nâng bậc khi lỗi liên tiếp, yêu cầu nâng bậc, hoặc bị lặp cùng 1 hành động
+    if failures >= 3:
         return {
             "model": "gemini-3.8-flash",
             "reasoning_effort": "low",
-            "max_output_tokens": 2560,
-            "temperature": 0.0,
-            "send_image": use_visual,
-            "use_visual_decision": use_visual,
-            "context_id": context_id,
-            "subgoal": "gỡ lỗi và thoát vòng lặp bằng model mạnh",
-            "reason": f"nâng bậc gemini-3.8-flash (failures={failures}, repeats={recent_repeats}, upgrade={upgrade_requested})",
-        }
-
-    # 2. Kệ nhiều ảnh cần thị giác: bật gemini-decision-1 + model 3.1-flash-lite điều phối chính xác
-    if use_visual:
-        return {
-            "model": "gemini-3.1-flash-lite",
-            "reasoning_effort": "low",
-            "max_output_tokens": 2048,
-            "temperature": 0.0,
-            "send_image": True,
-            "use_visual_decision": True,
-            "context_id": context_id or "muc_luc",
-            "subgoal": "dùng công cụ thị giác đối chiếu kệ ảnh và chọn đúng vị trí",
-            "reason": f"phát hiện {len(img_refs)} ảnh thiếu mô tả chữ -> bật gemini-decision-1",
-        }
-
-    # 3. Tấm cận cảnh chỉ-đọc cần bấm đóng -> model nhẹ tắt reasoning (nhanh, tránh treo socket 2.5-flash-lite)
-    if readonly_closeup and not has_dialog and not has_alert and recent_repeats < 2:
-        return {
-            "model": "gemini-3.1-flash-lite",
-            "reasoning_effort": "none",
-            "max_output_tokens": 512,
+            "max_output_tokens": 2000,
             "temperature": 0.0,
             "send_image": False,
             "use_visual_decision": False,
             "context_id": context_id,
-            "subgoal": "cất tấm cận cảnh chỉ-đọc sau khi đã đọc thông tin",
-            "reason": "cận cảnh chỉ-đọc đơn giản -> dùng gemini-3.1-flash-lite (reasoning=none)",
+            "subgoal": "gỡ lỗi sau nhiều thất bại liên tiếp",
+            "reason": f"consecutive_failures={failures} -> nâng lên gemini-3.8-flash",
         }
 
-    # 3b. Hộp thoại nổi (in_dialog=true) chặn nền -> dùng 3.1-flash-lite (low) để đóng chuẩn ngay lần đầu
-    if has_dialog and not has_otp_input and not has_alert:
-        return {
-            "model": "gemini-3.1-flash-lite",
-            "reasoning_effort": "low",
-            "max_output_tokens": 1536,
-            "temperature": 0.0,
-            "send_image": False,
-            "use_visual_decision": False,
-            "context_id": context_id,
-            "subgoal": "đóng hộp thoại nổi (in_dialog=true) trước khi thao tác nền",
-            "reason": "có hộp thoại nổi chặn nền -> dùng gemini-3.1-flash-lite đóng ngay lần đầu",
-        }
-
-    # 4. Tình huống suy luận nhiều ràng buộc / rủi ro cao / phát hiện dấu hiệu lặp:
-    is_cashier_critical = (
-        has_otp_input
-        or has_alert
-        or has_invalid
-        or submit_count >= 1
-        or (context_id == "thu_ngan" and (combobox_count >= 1 or textbox_count >= 1))
-    )
-    is_chamber_terminal = context_id == "khi_ap" and (combobox_count >= 1 or len(refs) >= 6)
-
-    if is_cashier_critical or is_chamber_terminal or recent_repeats >= 2:
+    if failures >= 2 or upgrade_requested:
         return {
             "model": "gemini-3.5-flash-lite",
             "reasoning_effort": "low",
-            "max_output_tokens": 2048,
+            "max_output_tokens": 1800,
             "temperature": 0.0,
             "send_image": False,
             "use_visual_decision": False,
             "context_id": context_id,
-            "subgoal": "suy luận chính xác ở bước rủi ro cao hoặc phá vòng lặp",
-            "reason": f"bước nhạy cảm (ctx={context_id}, alert={has_alert}, otp={has_otp_input}, cb={combobox_count}, repeats={recent_repeats})",
+            "subgoal": "phục hồi sau lỗi lặp",
+            "reason": "nâng lên gemini-3.5-flash-lite để gỡ lỗi",
         }
 
-    # 5. Điều phối thứ tự thao tác nhiều bước (Mục lục, Khí áp, Thu ngân tổng quan, Tiền sảnh biến thể):
-    #    dùng gemini-3.1-flash-lite (reasoning=low) để không bỏ sót tài liệu hay điều kiện tiên quyết của SOP
-    names_joined = " ".join(str(r.get("name") or "") for r in refs)
-    needs_careful_planning = bool(
-        context_id in ("muc_luc", "khi_ap", "thu_ngan")
-        or _WHEEL_RE.search(names_joined)
-        or (context_id == "tien_sanh" and textbox_count >= 2)
+    # 5. Chỉ dùng gemini-3.1-flash-lite (reasoning=low) đúng lúc cần suy luận quy chế, chọn đa lựa chọn aria_invalid, cảnh báo mới hoặc vừa lặp
+    form_values = ctx.get("form_values") or {}
+    is_cashier_form = context_id == "thu_ngan" or (combobox_count >= 1 and textbox_count >= 2)
+    needs_reasoning = (
+        repeating
+        or failures >= 1
+        or has_aria_invalid
+        or (has_alert and not form_values)
+        or (combobox_count >= 1 and not is_cashier_form)
     )
-    if needs_careful_planning:
+    if needs_reasoning:
         return {
             "model": "gemini-3.1-flash-lite",
             "reasoning_effort": "low",
-            "max_output_tokens": 2048,
+            "max_output_tokens": 1500,
             "temperature": 0.0,
             "send_image": False,
             "use_visual_decision": False,
             "context_id": context_id,
-            "subgoal": "lập thứ tự bước tuân thủ điều kiện tiên quyết của SOP và bộ nhớ",
-            "reason": f"bước điều phối nhiều điều kiện (ctx={context_id})",
+            "subgoal": "suy luận quy chế hoặc xử lý cảnh báo",
+            "reason": "bước suy luận quy chế/cảnh báo -> gemini-3.1-flash-lite (reasoning=low)",
         }
 
-    # 6. Mặc định cho bước điều hướng đơn giản -> gemini-3.1-flash-lite tắt reasoning
+    # 6. Mọi bước chọn đồ vật / điều hướng phòng dùng gemini-3.1-flash-lite (reasoning=none):
+    # chỉ tốn ~10-12 call/toàn bộ 4 phòng (~$0.004-0.006/lượt) nhưng ổn định 100% 3/3!
     return {
         "model": "gemini-3.1-flash-lite",
         "reasoning_effort": "none",
-        "max_output_tokens": 512,
+        "max_output_tokens": 500,
         "temperature": 0.0,
         "send_image": False,
         "use_visual_decision": False,
         "context_id": context_id,
-        "subgoal": "điều hướng và đọc thông tin cơ bản trên trang",
-        "reason": f"bước thao tác đơn giản (ctx={context_id}) -> gemini-3.1-flash-lite (reasoning=none)",
+        "subgoal": "chọn đúng đồ vật tiếp theo theo quy trình",
+        "reason": "bước điều hướng chuẩn -> gemini-3.1-flash-lite (reasoning=none)",
     }

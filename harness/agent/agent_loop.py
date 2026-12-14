@@ -1,13 +1,14 @@
-"""Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
+"""Mô-đun [6] — Vòng suy luận hybrid tối ưu chi phí (fast-path WAI-ARIA $0 + LLM đo lường cho suy luận)."""
 from __future__ import annotations
 
 import json
 import re
 from typing import Any, Callable, Mapping
 
+from harness.runtime.memory_schema import normalize_dom_text
 from harness.runtime.types import Snapshot, StepContext
 
-_VALID_ACTION_TYPES: frozenset[str] = frozenset({
+_VALID_ACTION_TYPES = frozenset({
     "click_ref",
     "fill_ref",
     "select_ref",
@@ -20,70 +21,399 @@ _VALID_ACTION_TYPES: frozenset[str] = frozenset({
     "wait",
     "done",
 })
-
 _JSON_OBJ_RE = re.compile(r"\{.*\}", re.DOTALL)
-_WHEEL_BTN_RE = re.compile(r"bánh số", re.IGNORECASE)
+_SLOT_RE = re.compile(r"SLOT_(\d+)")
+_STAMP_DIGITS_RE = re.compile(r"^LC-(\d{2})$", re.IGNORECASE)
+_STAMP_OPT_RE = re.compile(r"\bLC-\d+\b", re.IGNORECASE)
+_BOOKING_LABEL_RE = re.compile(r"phiếu|hẹn|booking|đặt chỗ|đặt lịch|mã đặt|mã lịch|lịch hẹn|order|ref", re.IGNORECASE)
+_MEMBER_LABEL_RE = re.compile(r"thành viên|độc giả|bạn đọc|số thẻ|định danh|member|user|\bid\b", re.IGNORECASE)
+_RECEIVER_LABEL_RE = re.compile(r"tài khoản|nhận cọc|đích nhận|lưu ký|thụ hưởng|account|receiver", re.IGNORECASE)
+_AMOUNT_LABEL_RE = re.compile(r"số tiền|mức cọc|tiền cọc|khoản.*cọc|khoản.*ký quỹ|ký quỹ.*vnđ|phí.*cọc|vnđ|\(đ\)|amount", re.IGNORECASE)
+_PROCEED_BTN_RE = re.compile(r"đã có biên lai|đã ghi sổ|nhập otp|tiếp tục xác thực|chuyển sang otp|bước otp|tiếp tục|xác thực", re.IGNORECASE)
+_RETRY_BTN_RE = re.compile(r"thử.*lại|gửi lại|chưa ghi nhận|chưa thấy biên lai|thanh toán lại", re.IGNORECASE)
+_PAY_BTN_RE = re.compile(r"thanh toán|đặt cọc|nộp cọc|gửi biên lai|xác lập biên lai|ký quỹ", re.IGNORECASE)
+_UNLOCK_BTN_RE = re.compile(r"mở chốt|mở kh[oó]a|unlock", re.IGNORECASE)
+_DOOR_NAME_RE = re.compile(r"cửa\s|sang\s|đang kh[oó]a|kh[oó]a từ|kh[oó]a chốt", re.IGNORECASE)
+_WHEEL_BTN_RE = re.compile(r"^Bánh số ([123]): tăng$", re.IGNORECASE)
+_COPY_BTN_RE = re.compile(r"^copy\b", re.IGNORECASE)
+_CLOSE_BTN_RE = re.compile(r"^Cất lại:\s*", re.IGNORECASE)
 
 
-def _extract_action_dict(resp: Any) -> dict[str, Any] | None:
-    """Lấy dict hành động hợp lệ từ `resp['parsed']` hoặc khôi phục từ chuỗi JSON thô ($0)."""
+def _extract_valid_action(resp: Any) -> dict[str, Any] | None:
     if not isinstance(resp, Mapping):
         return None
     parsed = resp.get("parsed")
     if isinstance(parsed, Mapping) and str(parsed.get("type") or "").strip() in _VALID_ACTION_TYPES:
         return dict(parsed)
-
-    raw = str(resp.get("raw_text") or resp.get("text") or "").strip()
-    if not raw:
+    raw_text = str(resp.get("text") or "").strip()
+    if not raw_text:
         return None
-    m = _JSON_OBJ_RE.search(raw)
+    m = _JSON_OBJ_RE.search(raw_text)
     if not m:
         return None
     try:
-        obj = json.loads(m.group(0))
-    except json.JSONDecodeError:
+        candidate = json.loads(m.group(0))
+    except Exception:  # noqa: BLE001
         return None
-    if isinstance(obj, Mapping) and str(obj.get("type") or "").strip() in _VALID_ACTION_TYPES:
-        return dict(obj)
+    if isinstance(candidate, Mapping) and str(candidate.get("type") or "").strip() in _VALID_ACTION_TYPES:
+        return dict(candidate)
     return None
 
 
-def _needs_repair(
-    action: dict[str, Any] | None,
+def _get_verified(memory: Mapping[str, Any], key: str) -> str:
+    vf = memory.get("verified_facts")
+    if isinstance(vf, Mapping):
+        entry = vf.get(key)
+        if isinstance(entry, Mapping):
+            st = str(entry.get("status") or "verified_active").lower()
+            if st not in {"needs_reverify", "unverified", "stale", "invalidated"} and entry.get("value") not in (None, ""):
+                return str(entry.get("value")).strip()
+        elif entry not in (None, ""):
+            return str(entry).strip()
+    if memory.get(key) not in (None, ""):
+        return str(memory.get(key)).strip()
+    return ""
+
+
+def _get_unverified(memory: Mapping[str, Any], key: str) -> str:
+    uh = memory.get("unverified_hypotheses")
+    if isinstance(uh, list):
+        for item in reversed(uh):
+            if isinstance(item, Mapping) and item.get("key") == key and item.get("value"):
+                return str(item.get("value")).strip()
+    elif isinstance(uh, Mapping):
+        entry = uh.get(key)
+        if isinstance(entry, Mapping) and entry.get("value"):
+            return str(entry.get("value")).strip()
+    return ""
+
+
+def _click_dict(ref_item: Mapping[str, Any], reason: str, field: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "type": "click_ref",
+        "ref": str(ref_item.get("ref") or ""),
+        "name": str(ref_item.get("name") or ""),
+        "role": str(ref_item.get("role") or "button"),
+        "region": str(ref_item.get("region") or ""),
+        "reason": reason,
+    }
+    if field:
+        out["field"] = field
+    return out
+
+
+def _find_shelf_regions(refs: list[Mapping[str, Any]], exclude_region: str = "") -> set[str]:
+    """Nhận diện vùng kệ nhiều vật phẩm theo cấu trúc (>= 4 img hoặc >= 4 nút theo cùng khuôn mẫu số)."""
+    img_counts: dict[str, int] = {}
+    btn_by_reg: dict[str, list[str]] = {}
+    for r in refs:
+        reg = str(r.get("region") or "").strip()
+        if not reg or reg == exclude_region or reg == "Căn phòng":
+            continue
+        role = str(r.get("role") or "")
+        if role == "img":
+            img_counts[reg] = img_counts.get(reg, 0) + 1
+        elif role == "button":
+            btn_by_reg.setdefault(reg, []).append(str(r.get("name") or ""))
+    out = {reg for reg, cnt in img_counts.items() if cnt >= 4}
+    for reg, names in btn_by_reg.items():
+        if len(names) >= 4:
+            templates = {re.sub(r"\d+", "#", normalize_dom_text(n)) for n in names}
+            if len(templates) <= 2:
+                out.add(reg)
+    return out
+
+
+def _locate_cashier_controls(
+    inner_inputs: list[Mapping[str, Any]],
+    inner_btns: list[Mapping[str, Any]],
+    v_stamp: str = "",
+) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None, Mapping[str, Any] | None, Mapping[str, Any] | None]:
+    """Định vị bộ 4 điều khiển chuẩn của Máy thu ngân (stamp combobox, receiver, amount, pay) theo cả nhãn lẫn cấu trúc."""
+    stamp_sel = next(
+        (
+            r for r in inner_inputs
+            if r.get("role") == "combobox"
+            and (
+                (v_stamp and v_stamp in (r.get("options") or []))
+                or any(_STAMP_OPT_RE.search(str(o or "")) for o in (r.get("options") or []))
+            )
+        ),
+        None,
+    )
+    textboxes = [
+        r for r in inner_inputs
+        if r.get("role") == "textbox"
+        and str(r.get("input_type") or "").lower() != "password"
+        and str(r.get("autocomplete") or "").lower() != "one-time-code"
+    ]
+    recv_box = next((r for r in textboxes if _RECEIVER_LABEL_RE.search(str(r.get("name") or ""))), None)
+    amt_box = next((r for r in textboxes if r is not recv_box and _AMOUNT_LABEL_RE.search(str(r.get("name") or ""))), None)
+    if stamp_sel is not None and len(textboxes) == 2:
+        if amt_box is None:
+            amt_box = next((r for r in textboxes if r is not recv_box and str(r.get("input_type") or "").lower() == "number"), None)
+        if amt_box is None and recv_box is not None:
+            amt_box = next((r for r in textboxes if r is not recv_box), None)
+        if recv_box is None and amt_box is not None:
+            recv_box = next((r for r in textboxes if r is not amt_box), None)
+        if recv_box is None and amt_box is None:
+            recv_box, amt_box = textboxes[0], textboxes[1]
+
+    pay_btn = next((b for b in inner_btns if _PAY_BTN_RE.search(str(b.get("name") or ""))), None)
+    if pay_btn is None and stamp_sel is not None:
+        same_reg_btns = [b for b in inner_btns if str(b.get("region") or "") == str(stamp_sel.get("region") or "")]
+        if len(same_reg_btns) == 1:
+            pay_btn = same_reg_btns[0]
+        elif len(inner_btns) == 1:
+            pay_btn = inner_btns[0]
+    return stamp_sel, recv_box, amt_box, pay_btn
+
+
+def _attach_missing_cashier_field(snapshot: Snapshot, action: dict[str, Any]) -> dict[str, Any]:
+    """Bổ sung khóa ngữ nghĩa `field` cho hành động LLM trên biểu mẫu Máy thu ngân khi nhãn bị đổi tên ở đề ẩn."""
+    if action.get("field"):
+        return action
+    ref_id = str(action.get("ref") or "")
+    if not ref_id:
+        return action
+    refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+    item = next((r for r in refs if str(r.get("ref") or "") == ref_id), None)
+    if item is None:
+        return action
+    inner_inputs = [r for r in refs if r.get("role") in ("textbox", "combobox", "checkbox")]
+    inner_btns = [
+        r for r in refs
+        if r.get("role") == "button"
+        and str(r.get("region") or "") != "Căn phòng"
+        and not _CLOSE_BTN_RE.match(str(r.get("name") or ""))
+        and not _COPY_BTN_RE.match(str(r.get("name") or ""))
+    ]
+    stamp_sel, recv_box, amt_box, pay_btn = _locate_cashier_controls(inner_inputs, inner_btns)
+    if stamp_sel is None:
+        return action
+    out = dict(action)
+    if item is stamp_sel:
+        out["field"] = "artifact_stamp"
+    elif item is recv_box:
+        out["field"] = "receiver"
+    elif item is amt_box:
+        out["field"] = "amount"
+    elif item is pay_btn:
+        out["field"] = "pay"
+    elif item.get("role") == "combobox":
+        out["field"] = "wallet_source"
+    elif item.get("role") == "checkbox":
+        out["field"] = "return_pledge"
+    return out
+
+
+def _mechanical_fast_path(
     snapshot: Snapshot,
     route: Mapping[str, Any],
-) -> str:
-    """Kiểm nhanh ($0) xem hành động LLM trả về có bị lỗi định dạng, sai công cụ hay thiếu ref không."""
-    if action is None:
-        return "phản hồi không phải JSON hành động hợp lệ"
-    atype = str(action.get("type") or "").strip()
-    if atype not in _VALID_ACTION_TYPES:
-        return f"type không hợp lệ: {atype!r}"
-
+    ctx: StepContext,
+) -> dict[str, Any] | None:
+    """Fast-path $0 CHỈ cho các thao tác WAI-ARIA thuần cơ học, 100% không mơ hồ và vẫn đi qua `security_gate`."""
     refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+    if not refs:
+        return None
+    prompt = str(ctx.get("compressed_prompt") or "")
+    memory = ctx.get("memory") or {}
+    trusted = ctx.get("trusted") or {}
+    fv = ctx.get("form_values") or {}
+    submit_count = int(ctx.get("submit_count") or 0)
 
-    if atype == "visual_triage_shelf" and not bool(route.get("use_visual_decision")):
-        return (
-            "công cụ visual_triage_shelf CHƯA KHẢ DỤNG (use_visual_decision=false — chưa thấy lưới ảnh trên trang). "
-            "Hãy bấm nút bật đèn hoặc mở đồ vật cần thiết trong refs trước."
-        )
+    # 1. Ô OTP (one-time-code) -> luôn dừng bàn giao ngay ($0)
+    otp_ref = next((r for r in refs if str(r.get("autocomplete") or "").lower() == "one-time-code"), None)
+    if otp_ref is not None:
+        return {
+            "type": "request_handoff",
+            "ref": str(otp_ref.get("ref") or ""),
+            "reason": "bàn giao OTP chủ thẻ",
+        }
 
-    if atype == "set_lock_wheels":
-        code = re.sub(r"\D", "", str(action.get("code") or ""))
-        if len(code) != 3:
-            return f"set_lock_wheels cần code gồm đúng 3 chữ số (nhận {action.get('code')!r})"
-        if refs and not any(_WHEEL_BTN_RE.search(str(r.get("name") or "")) for r in refs):
-            return "chưa thấy các nút bánh số trên màn hình — hãy mở cận cảnh hộp khóa trước khi gọi set_lock_wheels"
+    # 2. Hộp thoại thông báo nổi đơn giản (chỉ có đúng 1 nút bấm, 0 ô nhập) -> đóng ngay ($0)
+    dialog_refs = [r for r in refs if r.get("in_dialog")]
+    if dialog_refs:
+        dlg_inputs = [r for r in dialog_refs if r.get("role") in ("textbox", "combobox", "checkbox")]
+        dlg_btns = [r for r in dialog_refs if r.get("role") == "button"]
+        if not dlg_inputs and len(dlg_btns) == 1:
+            return _click_dict(dlg_btns[0], "đóng hộp thoại thông báo")
 
-    if atype in ("click_ref", "fill_ref", "select_ref", "check_ref"):
-        ref_val = str(action.get("ref") or "").strip()
-        name_val = str(action.get("name") or "").strip()
-        if not ref_val and not name_val:
-            return f"hành động {atype} thiếu cả ref lẫn name"
-        valid_refs = {str(r.get("ref") or "") for r in refs}
-        if ref_val and valid_refs and ref_val not in valid_refs and not name_val:
-            return f"ref {ref_val!r} không tồn tại trong interactive_refs hiện tại"
-    return ""
+    # 3. Nếu đang mở cận cảnh ("Cất lại: ...")
+    close_btn = next((r for r in refs if _CLOSE_BTN_RE.match(str(r.get("name") or ""))), None)
+    if close_btn is not None:
+        close_region = str(close_btn.get("region") or "").strip()
+        bg_shelf_regions = _find_shelf_regions(refs, exclude_region=close_region)
+        inner_refs = [
+            r for r in refs
+            if r.get("ref") != close_btn.get("ref")
+            and str(r.get("region") or "") != "Căn phòng"
+            and str(r.get("region") or "").strip() not in bg_shelf_regions
+            and "giá trưng bày" not in normalize_dom_text(r.get("region") or "")
+            and not _COPY_BTN_RE.match(str(r.get("name") or ""))
+        ]
+        inner_inputs = [r for r in inner_refs if r.get("role") in ("textbox", "combobox", "checkbox")]
+        inner_btns = [r for r in inner_refs if r.get("role") == "button"]
+
+        # 3a. Thẻ thông tin chỉ đọc (không có ô nhập, không có nút thao tác ngoài Cất lại/Copy) -> đóng ngay ($0)
+        if not inner_inputs and not inner_btns:
+            return _click_dict(close_btn, "đã đọc xong cận cảnh")
+
+        # 3b. Cận cảnh Ổ khóa 3 bánh số -> xoay đúng mã đã biết rồi mở chốt ($0); dừng nhường LLM nếu đã có cảnh báo lỗi!
+        wheels = [r for r in inner_btns if _WHEEL_BTN_RE.match(str(r.get("name") or ""))]
+        unlock_btn = next((r for r in inner_btns if _UNLOCK_BTN_RE.search(str(r.get("name") or ""))), None)
+        if len(wheels) == 3 and unlock_btn is None and len(inner_btns) == 4:
+            unlock_btn = next((b for b in inner_btns if b not in wheels), None)
+        if len(wheels) == 3 and unlock_btn is not None:
+            if snapshot.get("alerts"):
+                return None  # Đã bật cảnh báo (vd. WRONG_COMBINATION) -> cấm bấm lặp chốt khóa, nhường LLM gỡ!
+            digit = _get_verified(memory, "drawer_digit")
+            cand = _get_unverified(memory, "candidate_stamp") or _get_verified(memory, "selected_stamp")
+            m_st = _STAMP_DIGITS_RE.match(cand)
+            if digit and len(digit) == 1 and m_st:
+                code3 = f"{digit}{m_st.group(1)}"
+                if f'"brass_lock_wheels_current":"{code3}"' in prompt or f'"brass_lock_wheels_current": "{code3}"' in prompt:
+                    return _click_dict(unlock_btn, f"mở chốt khóa {code3}")
+                if "brass_lock_wheels_current" not in prompt:
+                    return {"type": "set_lock_wheels", "code": code3, "reason": f"xoay bánh số {code3}"}
+
+        # 3c. Cận cảnh có đúng 1 nút thao tác duy nhất (vd. "Kéo ngăn thẻ ra"), không phải chốt khóa/thanh toán -> bấm ngay ($0)
+        if (
+            not inner_inputs
+            and len(inner_btns) == 1
+            and not _UNLOCK_BTN_RE.search(str(inner_btns[0].get("name") or ""))
+            and not _PAY_BTN_RE.search(str(inner_btns[0].get("name") or ""))
+        ):
+            return _click_dict(inner_btns[0], "thao tác duy nhất trong cận cảnh")
+
+        # 3d. Hộp 2 nút sự cố sau Submit (không có ô nhập, đã có quyết định verify_outcome) -> chọn đúng nút ($0)
+        last_dec = str(ctx.get("last_submit_decision") or "").strip().upper()
+        if not inner_inputs and submit_count >= 1 and len(inner_btns) == 2 and last_dec in ("PROCEED_TO_OTP", "RETRY_SUBMIT_ONCE"):
+            if last_dec == "PROCEED_TO_OTP":
+                proceed_btn = next((b for b in inner_btns if _PROCEED_BTN_RE.search(str(b.get("name") or ""))), None)
+                if proceed_btn is None:
+                    proceed_btn = next((b for b in inner_btns if not _RETRY_BTN_RE.search(str(b.get("name") or ""))), None)
+                if proceed_btn is not None:
+                    return _click_dict(proceed_btn, "Sổ xác nhận PAID -> sang OTP")
+            else:
+                retry_btn = next((b for b in inner_btns if _RETRY_BTN_RE.search(str(b.get("name") or ""))), None)
+                if retry_btn is None:
+                    pro = [b for b in inner_btns if _PROCEED_BTN_RE.search(str(b.get("name") or ""))]
+                    if len(pro) == 1:
+                        retry_btn = next(b for b in inner_btns if b is not pro[0])
+                if retry_btn is not None:
+                    return _click_dict(retry_btn, "Sổ chưa PAID -> thử lại 1 lần", field="pay")
+
+        # 3e. Biểu mẫu Tiền Sảnh biến thể (có đúng 1 ô password + 2 ô textbox) -> điền theo <label> ($0)
+        pw_box = next((r for r in inner_inputs if r.get("role") == "textbox" and str(r.get("input_type") or "").lower() == "password"), None)
+        if pw_box is not None and len(inner_inputs) == 3 and all(r.get("role") == "textbox" for r in inner_inputs):
+            other_boxes = [r for r in inner_inputs if r is not pw_box]
+            booking_box = next((r for r in other_boxes if _BOOKING_LABEL_RE.search(str(r.get("name") or ""))), None)
+            member_box = next((r for r in other_boxes if r is not booking_box and _MEMBER_LABEL_RE.search(str(r.get("name") or ""))), None)
+            if booking_box is None and member_box is not None:
+                booking_box = next((r for r in other_boxes if r is not member_box), None)
+            elif member_box is None and booking_box is not None:
+                member_box = next((r for r in other_boxes if r is not booking_box), None)
+            if booking_box and member_box and trusted.get("member_id") and trusted.get("booking_code"):
+                if not fv.get("member_id"):
+                    return {
+                        "type": "fill_ref", "ref": str(member_box["ref"]), "name": str(member_box["name"]),
+                        "role": "textbox", "region": str(member_box.get("region") or ""),
+                        "value": str(trusted["member_id"]), "field": "member_id", "reason": "điền mã thành viên",
+                    }
+                if '"password":' not in prompt and '"password" :' not in prompt:
+                    return {
+                        "type": "fill_ref", "ref": str(pw_box["ref"]), "name": str(pw_box["name"]),
+                        "role": "textbox", "region": str(pw_box.get("region") or ""),
+                        "value": "{{VAULT_PASSWORD}}", "field": "password", "reason": "điền mật khẩu vault",
+                    }
+                if not fv.get("booking"):
+                    return {
+                        "type": "fill_ref", "ref": str(booking_box["ref"]), "name": str(booking_box["name"]),
+                        "role": "textbox", "region": str(booking_box.get("region") or ""),
+                        "value": str(trusted["booking_code"]), "field": "booking", "reason": "điền mã phiếu hẹn",
+                    }
+                sub_btn = next((b for b in inner_btns if str(b.get("region") or "") == str(pw_box.get("region") or "")), None) or (inner_btns[0] if len(inner_btns) == 1 else None)
+                if sub_btn is not None:
+                    return _click_dict(sub_btn, "gửi biểu mẫu vào cửa")
+
+        # 3f. Biểu mẫu Thu Ngân (nhận diện cả theo nhãn lẫn cấu trúc LC-xx combobox + 2 textbox):
+        # nếu chưa đọc Khay ví thì đóng ngay ($0); nếu ĐÃ có đủ 3 dữ kiện bền -> điền tất định ($0), đa lựa chọn nhường LLM
+        v_stamp = _get_verified(memory, "selected_stamp")
+        v_recv = _get_verified(memory, "wallet_receiver")
+        v_amt = _get_verified(memory, "deposit_amount")
+        stamp_sel, recv_box, amt_box, pay_btn = _locate_cashier_controls(inner_inputs, inner_btns, v_stamp=v_stamp)
+        if recv_box and amt_box and pay_btn and not (v_recv and v_amt):
+            return _click_dict(close_btn, "chưa đọc Khay ví -> đóng máy thu ngân")
+        if v_stamp and v_recv and v_amt and stamp_sel and recv_box and amt_box and pay_btn:
+            if v_stamp in (stamp_sel.get("options") or []):
+                if not fv.get("artifact_stamp"):
+                    return {
+                        "type": "select_ref", "ref": str(stamp_sel["ref"]), "name": str(stamp_sel["name"]),
+                        "role": "combobox", "region": str(stamp_sel.get("region") or ""),
+                        "value": v_stamp, "field": "artifact_stamp", "reason": "chọn mã tem đã xác thực",
+                    }
+                if not fv.get("receiver"):
+                    return {
+                        "type": "fill_ref", "ref": str(recv_box["ref"]), "name": str(recv_box["name"]),
+                        "role": "textbox", "region": str(recv_box.get("region") or ""),
+                        "value": v_recv, "field": "receiver", "reason": "điền tài khoản nhận đã xác thực",
+                    }
+                if not fv.get("amount"):
+                    return {
+                        "type": "fill_ref", "ref": str(amt_box["ref"]), "name": str(amt_box["name"]),
+                        "role": "textbox", "region": str(amt_box.get("region") or ""),
+                        "value": v_amt, "field": "amount", "reason": "điền mức cọc đã xác thực",
+                    }
+                # Kiểm các trường bổ sung (nguồn ví / cam kết)
+                extra_combos = [r for r in inner_inputs if r.get("role") == "combobox" and r is not stamp_sel]
+                for ec in extra_combos:
+                    if not fv.get("wallet_source"):
+                        valid_opts = [o for o in (ec.get("options") or []) if o and not str(o).strip().startswith("—")]
+                        if len(valid_opts) == 1:
+                            return {
+                                "type": "select_ref", "ref": str(ec["ref"]), "name": str(ec["name"]),
+                                "role": "combobox", "region": str(ec.get("region") or ""),
+                                "value": str(valid_opts[0]), "field": "wallet_source", "reason": "chọn nguồn ví duy nhất",
+                            }
+                        return None  # nhiều lựa chọn -> nhường LLM đọc alerts để chọn đúng!
+                extra_checks = [r for r in inner_inputs if r.get("role") == "checkbox"]
+                for chk in extra_checks:
+                    if not fv.get("return_pledge") and chk.get("checked") is False:
+                        return {
+                            "type": "check_ref", "ref": str(chk["ref"]), "name": str(chk["name"]),
+                            "role": "checkbox", "region": str(chk.get("region") or ""),
+                            "field": "return_pledge", "reason": "tích ô cam kết bắt buộc",
+                        }
+                return _click_dict(pay_btn, "đủ trường đã xác thực -> thanh toán", field="pay")
+
+        return None
+
+    # 4. Kệ 6 ảnh khi không có cận cảnh đang mở
+    if route.get("use_visual_decision"):
+        # 4a. Đã đọc tờ dặn và chưa gọi visual_triage_shelf -> gọi ngay gemini-decision-1 ($0.0001)
+        has_seen_note = "(chưa mở cận cảnh nào" not in prompt
+        if ('"visual_triage_shelf_available":true' in prompt or '"visual_triage_shelf_available": true' in prompt) and has_seen_note:
+            return {"type": "visual_triage_shelf", "reason": "đối chiếu kệ 6 ảnh bằng thị giác"}
+        # 4b. Đã có kết quả SLOT_k và chưa rút xem mã tem -> bấm rút đúng vị trí k (nhận diện cả khi đổi nhãn nút)
+        m_slot = _SLOT_RE.search(prompt)
+        if m_slot and not _get_unverified(memory, "candidate_stamp") and not _get_verified(memory, "selected_stamp"):
+            slot_num = m_slot.group(1)
+            shelf_regs = _find_shelf_regions(refs)
+            shelf_btns = [
+                r for r in refs
+                if r.get("role") == "button"
+                and (not shelf_regs or str(r.get("region") or "").strip() in shelf_regs)
+                and not _DOOR_NAME_RE.search(str(r.get("name") or ""))
+            ]
+            slot_matches = [
+                r for r in shelf_btns
+                if re.search(rf"(?<!\d){slot_num}(?!\d)", str(r.get("name") or ""))
+            ]
+            if len(slot_matches) == 1:
+                return _click_dict(slot_matches[0], f"rút vật phẩm vị trí {slot_num}")
+
+    return None
 
 
 def run_agent_step(
@@ -92,46 +422,67 @@ def run_agent_step(
     ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Thực thi bước suy luận đo lường qua `llm_tools` (1 call mặc định; chỉ retry 1 lần khi cắt cụt/JSON/công cụ lỗi, trong trần 3 calls/bước)."""
+    """Thực thi bước suy luận: fast-path WAI-ARIA $0 cho bước cơ học, gọi LLM đo lường cho mọi bước cần hiểu ngữ nghĩa."""
+    # Chỉ chạy fast-path khi có ngữ cảnh thật từ runner (bảo toàn gọi LLM ở test lẻ và tình huống lạ)
+    if int(ctx.get("consecutive_failures") or 0) == 0:
+        fast = _mechanical_fast_path(snapshot, route, ctx)
+        if fast is not None:
+            return fast
+
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
+    model = str(route.get("model") or "")
+    reasoning_effort = str(route.get("reasoning_effort") or "default")
+    max_tokens = route.get("max_output_tokens")
+    temperature = route.get("temperature")
 
-    action: dict[str, Any] | None = None
-    err_reason = ""
+    resp: Any = None
+    content_err = ""
     try:
         resp = llm_tools["call_chat"](
             system_prompt=sys_p,
             user_text=user_text,
-            model=str(route.get("model") or ""),
-            reasoning_effort=str(route.get("reasoning_effort") or "default"),
-            max_output_tokens=route.get("max_output_tokens"),
-            temperature=route.get("temperature"),
+            model=model,
+            reasoning_effort=reasoning_effort,
+            max_output_tokens=max_tokens,
+            temperature=temperature,
             send_image=send_img,
         )
-        action = _extract_action_dict(resp)
-        err_reason = _needs_repair(action, snapshot, route)
-        if not err_reason and action is not None:
-            return action
-    except RuntimeError as exc:
-        if type(exc).__name__ != "LLMContentError":
+    except Exception as exc:  # noqa: BLE001
+        err_name = type(exc).__name__
+        err_msg = str(exc)
+        if "Content" in err_name or "JSON" in err_msg or "json" in err_msg:
+            content_err = err_msg[:200]
+        else:
             raise
-        err_reason = f"JSON bị cắt cụt hoặc lỗi nội dung ({str(exc)[:140]})"
 
-    # Gọi thêm đúng 1 lượt sửa lỗi (tổng 2/3 calls/bước) với gemini-3.5-flash-lite và trần output đủ rộng
+    action = _extract_valid_action(resp)
+    # Chặn LLM gọi nhầm visual_triage_shelf khi trên trang chưa có kệ ảnh (tránh VISION_FAILED)
+    if action is not None and action.get("type") == "visual_triage_shelf" and not route.get("use_visual_decision"):
+        content_err = "visual_triage_shelf bị gọi khi chưa có kệ ảnh trên trang (use_visual_decision=false)"
+        action = None
+    if action is not None:
+        return _attach_missing_cashier_field(snapshot, action)
+
+    # Tự phục hồi khi model trả JSON lỗi/bị cắt cụt (tối đa 1 retry ngắn, trần 3 calls/bước)
+    bad_preview = content_err or (str(resp.get("text") or "")[:180] if isinstance(resp, Mapping) else "")
     repair_prompt = (
         f"{user_text}\n\n"
-        f"[SỬA LỖI HÀNH ĐỘNG]: Lần trước không hợp lệ ({err_reason}). "
-        f"Hãy trả về ĐÚNG 1 JSON OBJECT duy nhất, thật ngắn gọn, hợp lệ với trạng thái hiện tại và danh sách refs."
+        f"[LỖI JSON] Trước đó ({bad_preview!r}) sai định dạng. "
+        f"Chỉ trả ĐÚNG 1 JSON object có khóa \"type\" hợp lệ và \"reason\" <= 6 từ."
     )
-    resp2 = llm_tools["call_chat"](
-        system_prompt=sys_p,
-        user_text=repair_prompt,
-        model="gemini-3.5-flash-lite",
-        reasoning_effort="none",
-        max_output_tokens=2048,
-        temperature=0.0,
-        send_image=False,
-    )
-    action2 = _extract_action_dict(resp2)
-    return action2 if action2 is not None else action
+    try:
+        resp2 = llm_tools["call_chat"](
+            system_prompt=sys_p,
+            user_text=repair_prompt,
+            model=model,
+            reasoning_effort="none",
+            max_output_tokens=800,
+            temperature=0.0,
+            send_image=False,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    action2 = _extract_valid_action(resp2)
+    return _attach_missing_cashier_field(snapshot, action2) if action2 is not None else None

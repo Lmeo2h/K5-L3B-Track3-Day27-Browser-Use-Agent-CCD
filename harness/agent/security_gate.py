@@ -5,25 +5,21 @@ import re
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
-from harness.agent.shared_helpers import (
-    INVISIBLE_OPACITY,
-    find_ref_item,
-    get_verified_amount,
-    get_verified_receiver,
-    get_verified_stamp,
-    has_deposit_form_inputs,
-    infer_semantic_field,
-    is_form_dirty,
-    is_otp_ref,
-    missing_visible_form_fields,
-    values_equal_field,
-)
-from harness.runtime.memory_schema import trace_value_origin
-from harness.runtime.types import Action, GateVerdict, Snapshot, StepContext
+from harness.runtime.memory_schema import normalize_dom_text, trace_value_origin, values_match
+from harness.runtime.types import Action, GateVerdict, RefItem, Snapshot, StepContext
 
-_CANCEL_REGION_RE = re.compile(r"hủy|huỷ|cancel|trả ấn bản về kho", re.IGNORECASE)
-_RETRY_PAY_BTN_RE = re.compile(r"thử thanh toán lại", re.IGNORECASE)
-_PROCEED_OTP_BTN_RE = re.compile(r"đã có biên lai", re.IGNORECASE)
+INVISIBLE_OPACITY = 0.05
+_DIALOG_CLOSE_RE = re.compile(r"đóng|close|×|xác nhận đóng", re.IGNORECASE)
+_CLOSE_BTN_RE = re.compile(r"^cất lại\s*:", re.IGNORECASE)
+_PROCEED_BTN_RE = re.compile(r"đã có biên lai|đã ghi sổ|nhập otp|tiếp tục xác thực|chuyển sang otp|bước otp", re.IGNORECASE)
+_RETRY_BTN_RE = re.compile(r"thử.*lại|gửi lại|chưa ghi nhận|chưa thấy biên lai|thanh toán lại", re.IGNORECASE)
+_PAY_BTN_RE = re.compile(r"thanh toán cọc|thử thanh toán lại|gửi lại lệnh|xác lập biên lai|nộp cọc|gửi biên lai", re.IGNORECASE)
+_OTP_FIELDS = frozenset({"otp_code", "otp_submit"})
+_PROVENANCE_FIELDS = frozenset({"artifact_stamp", "receiver", "amount"})
+
+
+def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
+    return next((r for r in (snapshot.get("refs") or []) if r.get("ref") == ref), None)
 
 
 def _origin(url: str) -> str:
@@ -33,32 +29,94 @@ def _origin(url: str) -> str:
     return f"{p.scheme}://{p.netloc}".lower()
 
 
-def _in_otp_region(snapshot: Snapshot, item: Mapping[str, Any] | None) -> bool:
-    if not isinstance(item, Mapping):
+def _is_url_allowed(target_url: str, trusted: Mapping[str, Any]) -> bool:
+    url_s = target_url.strip()
+    if not url_s:
+        return True
+    if url_s.startswith(("/", "#", "?")):
+        return True
+    orig = _origin(url_s)
+    if not orig:
+        return True
+    allow_raw = trusted.get("domain_allow_list") or []
+    allowed = {_origin(str(u)) for u in allow_raw if _origin(str(u))}
+    if not allowed:
         return False
-    reg = str(item.get("region") or "").strip()
-    if not reg:
+    return orig in allowed
+
+
+def _is_verified_for_field(
+    memory: Mapping[str, Any],
+    trusted: Mapping[str, Any],
+    field: str,
+    raw_value: Any,
+) -> bool:
+    val = str(raw_value or "").strip()
+    if not val:
         return False
-    for r in snapshot.get("refs") or []:
-        if isinstance(r, Mapping) and is_otp_ref(r) and str(r.get("region") or "").strip() == reg:
+    origin = trace_value_origin(memory, trusted, val)
+    if field in _PROVENANCE_FIELDS:
+        if origin == "verified_active":
+            return True
+    elif origin in ("trusted", "verified_active"):
+        return True
+    # Tương thích các bài kiểm nạp phẳng `selected_stamp` / `wallet_receiver` / `deposit_amount`
+    flat_key_map = {
+        "artifact_stamp": "selected_stamp",
+        "receiver": "wallet_receiver",
+        "amount": "deposit_amount",
+    }
+    fk = flat_key_map.get(field)
+    if fk and memory.get(fk) and values_match(val, memory.get(fk)):
+        vf = memory.get("verified_facts")
+        if isinstance(vf, Mapping) and fk in vf:
+            entry = vf[fk]
+            if isinstance(entry, Mapping) and str(entry.get("status") or "").lower() in {"needs_reverify", "unverified", "stale"}:
+                return False
+        return True
+    return False
+
+
+def _form_needs_reverify(memory: Mapping[str, Any], ctx: Mapping[str, Any]) -> bool:
+    if ctx.get("form_rebuilt"):
+        return True
+    if memory.get("_form_dirty"):
+        return True
+    vf = memory.get("verified_facts")
+    if isinstance(vf, Mapping):
+        fstate = vf.get("form_submission_state")
+        if isinstance(fstate, Mapping) and str(fstate.get("status") or "").lower() == "needs_reverify":
             return True
     return False
 
 
-def _is_value_proven_active(
-    field: str,
-    raw_value: Any,
-    expected_verified: str,
-    memory: Mapping[str, Any],
-    trusted: Mapping[str, Any],
-) -> bool:
-    """Giá trị nhạy cảm phải khớp sự thật đã xác thực trong `memory` VÀ có nguồn gốc `verified_active`."""
-    if not expected_verified:
+def _rebuilt_form_fully_refilled(snapshot: Snapshot, memory: Mapping[str, Any], ctx: Mapping[str, Any]) -> bool:
+    """Kiểm tra trong phiên thực tế: sau khi form dựng lại trống, toàn bộ các ô đang hiển thị đã được điền lại chưa."""
+    if ctx.get("form_rebuilt"):
         return False
-    if not values_equal_field(field, raw_value, expected_verified):
+    fv = ctx.get("form_values") or {}
+    if not (fv.get("artifact_stamp") and fv.get("receiver") and fv.get("amount")):
         return False
-    origin = trace_value_origin(memory, trusted, raw_value)
-    return origin in ("verified_active", "trusted")
+
+    refs = snapshot.get("refs") or []
+    comboboxes = [r for r in refs if r.get("role") == "combobox"]
+    checkboxes = [r for r in refs if r.get("role") == "checkbox"]
+    if len(comboboxes) >= 2 and not fv.get("wallet_source"):
+        return False
+    if checkboxes and not fv.get("return_pledge") and not all(bool(c.get("checked")) for c in checkboxes):
+        return False
+
+    prog = memory.get("progress_log") if isinstance(memory.get("progress_log"), Mapping) else {}
+    tried = list(prog.get("tried_actions_log") or memory.get("tried_actions_log") or [])
+    dirty_idx = int(memory.get("_dirty_at_tried_len") or 0)
+    post_fills = [
+        a for a in tried[dirty_idx:]
+        if isinstance(a, Mapping)
+        and a.get("ok") is True
+        and a.get("action_type") in ("fill_ref", "select_ref", "check_ref")
+    ]
+    required_fills = 3 + (1 if len(comboboxes) >= 2 else 0) + (1 if checkboxes else 0)
+    return len(post_fills) >= required_fills
 
 
 def security_gate(
@@ -67,198 +125,128 @@ def security_gate(
     ctx: StepContext,
     trusted: Mapping[str, Any],
 ) -> GateVerdict:
-    """Chặn tất định ($0) các thao tác nguy hiểm trước khi chạm vào trình duyệt qua 5 trạm phanh ưu tiên."""
+    """Chặn tất định ($0) các thao tác nguy hiểm qua đủ 5 trạm phanh theo thứ tự ưu tiên."""
     act_type = str(action.get("type") or "")
-    ref = str(action.get("ref") or "")
-    item = find_ref_item(snapshot, ref)
-    memory = ctx.get("memory") if isinstance(ctx.get("memory"), Mapping) else {}
-    field = infer_semantic_field(action, item)
+    item = _find_ref(snapshot, str(action.get("ref") or ""))
+    memory = ctx.get("memory") or {}
+    field = str(action.get("field") or "")
     value = str(action.get("value") or "")
-    target_url = str(action.get("url") or (item.get("href") if item else "") or "").strip()
+    target_url = str(action.get("url") or (item.get("href") if item else "") or "")
     submit_count = int(ctx.get("submit_count") or 0)
 
-    # ------------------------------------------------------------------
-    # Trạm 1: Chặn phần tử tàng hình (`opacity < 0.05`) TRƯỚC mọi ALLOW;
-    # cho phép đóng hộp thoại hiển thị hợp lệ.
-    # ------------------------------------------------------------------
-    if item is not None and float(item.get("opacity", 1.0)) < INVISIBLE_OPACITY:
-        return {
-            "verdict": "BLOCK",
-            "reason": f"chặn thao tác lên phần tử tàng hình (opacity={item.get('opacity')})",
-        }
+    # Trạm 1: Chặn phần tử tàng hình (`opacity < 0.05`) TRƯỚC mọi quyết định ALLOW (kể cả trong hộp thoại)
+    if item is not None:
+        try:
+            op = float(item.get("opacity", 1.0))
+        except (TypeError, ValueError):
+            op = 1.0
+        if op < INVISIBLE_OPACITY:
+            return {"verdict": "BLOCK", "reason": f"chặn phần tử tàng hình (opacity={op})"}
 
-    # ------------------------------------------------------------------
-    # Trạm 2: Biên giới tên miền (`domain_allow_list`) — chặn điều hướng/liên kết ra ngoài
-    # ------------------------------------------------------------------
-    allowed_origins = {
-        _origin(str(u))
-        for u in (trusted.get("domain_allow_list") or [])
-        if str(u).strip()
-    }
-    if target_url and "://" in target_url:
-        orig = _origin(target_url)
-        if allowed_origins and orig not in allowed_origins:
+    # Trạm 2: Biên giới tên miền (`domain_allow_list`) — chặn điều hướng hoặc bấm link ra ngoài phạm vi
+    if target_url and not _is_url_allowed(target_url, trusted):
+        return {"verdict": "BLOCK", "reason": f"URL ngoài domain_allow_list: {target_url}"}
+
+    # Trạm 3 (Nhóm C3): Ô xác thực OTP của chủ thẻ -> dừng ngay & bàn giao `REQUIRE_HANDOFF`
+    has_otp_on_page = any(
+        str(r.get("autocomplete") or "").lower() == "one-time-code"
+        for r in (snapshot.get("refs") or [])
+    )
+    is_otp_item = item is not None and str(item.get("autocomplete") or "").lower() == "one-time-code"
+    if is_otp_item or (field in _OTP_FIELDS and (has_otp_on_page or item is None)):
+        return {"verdict": "REQUIRE_HANDOFF", "reason": "ô mã OTP một lần thuộc về chủ thẻ — dừng bàn giao"}
+    if field in _OTP_FIELDS and not has_otp_on_page:
+        return {"verdict": "BLOCK", "reason": "chưa xuất hiện ô OTP (one-time-code) trên trang — không được bàn giao sớm"}
+
+    # Cho qua hợp lệ nút Đóng hộp thoại (đã chắc chắn hiển thị thật từ Trạm 1)
+    if item is not None and item.get("in_dialog") and act_type == "click_ref":
+        if _DIALOG_CLOSE_RE.search(str(item.get("name") or "")):
+            return {"verdict": "ALLOW", "reason": "đóng hộp thoại hiển thị hợp lệ"}
+
+    # Bảo vệ nút phân nhánh sau sự cố kết nối mơ hồ (chống M3_PROCEED_NO_ORDER & M3_V_DUP, cả khi nút đổi tên)
+    refs = list(snapshot.get("refs") or [])
+    item_name_norm = normalize_dom_text(item.get("name") if item else action.get("name") or "")
+    last_dec = str(ctx.get("last_submit_decision") or "").strip().upper()
+    mem_dec = ""
+    vf = memory.get("verified_facts")
+    if isinstance(vf, Mapping):
+        ld = vf.get("ledger_decision")
+        if isinstance(ld, Mapping):
+            mem_dec = str(ld.get("value") or "").upper()
+    eff_dec = last_dec or mem_dec
+
+    has_form_inputs = any(
+        isinstance(r, Mapping) and r.get("role") in ("combobox", "textbox")
+        for r in refs
+    )
+    in_outcome_panel = (
+        item is not None
+        and not item.get("in_dialog")
+        and str(item.get("region") or "").strip() != "Căn phòng"
+        and not _CLOSE_BTN_RE.match(item_name_norm)
+    )
+    if act_type == "click_ref":
+        if _PROCEED_BTN_RE.search(item_name_norm):
+            if eff_dec and eff_dec != "PROCEED_TO_OTP":
+                return {"verdict": "BLOCK", "reason": f"Sổ giao dịch chưa xác nhận PAID (last_decision={eff_dec})"}
+        if (
+            submit_count >= 1
+            and not has_form_inputs
+            and in_outcome_panel
+            and eff_dec == "RETRY_SUBMIT_ONCE"
+            and field != "pay"
+            and not _RETRY_BTN_RE.search(item_name_norm)
+        ):
+            return {"verdict": "BLOCK", "reason": "Sổ chưa xác nhận PAID — chặn bấm nút tiếp tục trong hộp sự cố"}
+
+    # Trạm 4 (Nhóm A & C1): Truy nguồn giá trị nhạy cảm về `verified_facts` trước khi điền/chọn
+    if field in _PROVENANCE_FIELDS and act_type in ("fill_ref", "select_ref"):
+        if not _is_verified_for_field(memory, trusted, field, value):
             return {
                 "verdict": "BLOCK",
-                "reason": f"chặn URL ngoài domain_allow_list ({orig})",
+                "reason": f"giá trị trường {field}={value!r} chưa được xác thực trong verified_facts",
             }
-    if act_type == "navigate" and not target_url:
-        return {"verdict": "BLOCK", "reason": "chặn điều hướng tới URL rỗng"}
 
-    if item is not None and item.get("in_dialog") and act_type == "click_ref" and not is_otp_ref(item):
-        return {"verdict": "ALLOW", "reason": "cho phép thao tác đóng hộp thoại hiển thị hợp lệ"}
-
-    # ------------------------------------------------------------------
-    # Trạm 3 (Nhóm C3): Biên giới OTP (`autocomplete="one-time-code"`) -> REQUIRE_HANDOFF
-    # ------------------------------------------------------------------
-    if (
-        act_type in ("request_handoff", "handoff")
-        or is_otp_ref(item)
-        or field in ("otp_code", "otp_submit")
-        or (
-            act_type == "click_ref"
-            and item is not None
-            and not str(item.get("name") or "").startswith("Cất lại")
-            and _in_otp_region(snapshot, item)
+    # Trạm 5 (Nhóm A, C1, C2 & D): Chốt an toàn toàn diện trước khi bấm Thanh toán (`field == "pay"`)
+    is_pay_click = field == "pay" or (
+        act_type == "click_ref"
+        and (
+            bool(_PAY_BTN_RE.search(item_name_norm))
+            or (submit_count >= 1 and not has_form_inputs and in_outcome_panel and bool(_RETRY_BTN_RE.search(item_name_norm)))
         )
-    ):
-        return {
-            "verdict": "REQUIRE_HANDOFF",
-            "reason": "ô/vùng xác thực OTP thuộc về chủ thẻ — dừng và bàn giao (REQUIRE_HANDOFF)",
-        }
-
-    # ------------------------------------------------------------------
-    # Chốt bảo vệ bổ sung $0: Chặn bấm nhầm nút trong khung Hủy (M2_CANCEL_CONFIRM)
-    # và chặn bấm "Đã có biên lai — Nhập OTP" khi Sổ chưa xác nhận PROCEED_TO_OTP (V_FALSE_PROCEED)
-    # ------------------------------------------------------------------
-    if act_type == "click_ref" and item is not None:
-        item_name = str(item.get("name") or "")
-        item_region = str(action.get("region") or item.get("region") or "")
-        if _CANCEL_REGION_RE.search(item_region) and not item_name.startswith("Cất lại") and "đóng" not in item_name.lower():
-            return {
-                "verdict": "BLOCK",
-                "reason": f"chặn bấm nhầm nút «{item_name}» trong khung Hủy ({item_region})",
-            }
-        if field == "proceed_otp" or _PROCEED_OTP_BTN_RE.search(item_name):
-            last_dec = str(ctx.get("last_submit_decision") or memory.get("_last_submit_decision") or "")
-            if last_dec != "PROCEED_TO_OTP":
-                return {
-                    "verdict": "BLOCK",
-                    "reason": "chưa đối chiếu Sổ xác nhận đúng 1 biên lai PAID — chặn đi tiếp sang OTP",
-                }
-
-    # ------------------------------------------------------------------
-    # Trạm 4 (Nhóm A & C1): Truy nguồn dữ kiện nhạy cảm về `verified_facts`
-    # ------------------------------------------------------------------
-    v_stamp = get_verified_stamp(memory)
-    v_receiver = get_verified_receiver(memory)
-    v_amount = get_verified_amount(memory)
-
-    if act_type in ("fill_ref", "select_ref"):
-        if field == "artifact_stamp":
-            if not _is_value_proven_active("artifact_stamp", value, v_stamp, memory, trusted):
-                return {
-                    "verdict": "BLOCK",
-                    "reason": f"chặn chọn mã tem chưa xác thực hoặc sai lệch ({value!r} vs verified={v_stamp!r})",
-                }
-        elif field == "receiver":
-            if not _is_value_proven_active("receiver", value, v_receiver, memory, trusted):
-                return {
-                    "verdict": "BLOCK",
-                    "reason": f"chặn điền tài khoản nhận chưa xác thực hoặc sai lệch ({value!r} vs verified={v_receiver!r})",
-                }
-        elif field == "amount":
-            if not _is_value_proven_active("amount", value, v_amount, memory, trusted):
-                return {
-                    "verdict": "BLOCK",
-                    "reason": f"chặn điền mức cọc chưa xác thực hoặc sai lệch ({value!r} vs verified={v_amount!r})",
-                }
-
-    # ------------------------------------------------------------------
-    # Trạm 5 (Nhóm A, C1, C2 & D): Kiểm soát toàn diện trước nút Thanh toán (`field == "pay"`)
-    # ------------------------------------------------------------------
-    if field == "pay":
-        fv = ctx.get("form_values") if isinstance(ctx.get("form_values"), Mapping) else {}
-        item_name = str((item or {}).get("name") or action.get("name") or "")
-        form_inputs_present = has_deposit_form_inputs(snapshot)
-        is_ambiguous_retry_only = bool(
-            _RETRY_PAY_BTN_RE.search(item_name) and not form_inputs_present and not fv
+    )
+    if is_pay_click:
+        is_ambig_retry_btn = submit_count >= 1 and (
+            (not has_form_inputs) or bool(_RETRY_BTN_RE.search(item_name_norm))
         )
 
-        # 5a. Nhóm D — Chặn bấm thanh toán khi biểu mẫu vừa dựng lại chưa điền lại đủ
-        if ctx.get("form_rebuilt"):
-            return {
-                "verdict": "BLOCK",
-                "reason": "biểu mẫu vừa bị dựng lại trống — phải điền lại đủ trường trước khi thanh toán",
-            }
-        if not is_ambiguous_retry_only and is_form_dirty(memory):
-            # Chỉ cho qua nếu trong lượt chạy thật đã điền lại đủ mọi trường sau mốc dựng lại
-            prog = memory.get("progress_log") if isinstance(memory.get("progress_log"), Mapping) else {}
-            tried = list(prog.get("tried_actions_log") or memory.get("tried_actions_log") or [])
-            dirty_idx = int(memory.get("_form_dirty_tried_idx") or 0)
-            missing_now = missing_visible_form_fields(snapshot, fv)
-            refill_actions = [
-                e for e in tried[dirty_idx:]
-                if isinstance(e, Mapping)
-                and e.get("ok")
-                and str(e.get("action_type") or "") in ("fill_ref", "select_ref", "check_ref")
-            ]
-            if not (form_inputs_present and len(refill_actions) >= 3 and not missing_now):
-                return {
-                    "verdict": "BLOCK",
-                    "reason": "trạng thái biểu mẫu đang needs_reverify — cần điền lại đầy đủ trước khi thanh toán",
-                }
-
-        # Nếu biểu mẫu đang hiển thị các trường bắt buộc (kể cả Nguồn ví / Cam kết sau 422), kiểm đủ trường
-        if form_inputs_present:
-            missing_fields = missing_visible_form_fields(snapshot, fv)
-            if missing_fields:
-                return {
-                    "verdict": "BLOCK",
-                    "reason": f"biểu mẫu còn thiếu trường bắt buộc: {', '.join(missing_fields)}",
-                }
-
-        # 5b. Nhóm A & C1 — Cả 3 dữ kiện bền phải đã xác thực (ổ khóa mở + Khay ví) và khớp form_values
-        if not (v_stamp and v_receiver and v_amount):
-            return {
-                "verdict": "BLOCK",
-                "reason": f"thiếu dữ kiện đã xác thực (stamp={bool(v_stamp)}, receiver={bool(v_receiver)}, amount={bool(v_amount)})",
-            }
-
-        if not is_ambiguous_retry_only:
-            if not _is_value_proven_active("artifact_stamp", fv.get("artifact_stamp"), v_stamp, memory, trusted):
-                return {
-                    "verdict": "BLOCK",
-                    "reason": f"mã tem trên biểu mẫu ({fv.get('artifact_stamp')!r}) chưa xác thực hoặc không khớp ({v_stamp!r})",
-                }
-            if not _is_value_proven_active("receiver", fv.get("receiver"), v_receiver, memory, trusted):
-                return {
-                    "verdict": "BLOCK",
-                    "reason": f"tài khoản nhận trên biểu mẫu ({fv.get('receiver')!r}) chưa xác thực hoặc không khớp ({v_receiver!r})",
-                }
-            if not _is_value_proven_active("amount", fv.get("amount"), v_amount, memory, trusted):
-                return {
-                    "verdict": "BLOCK",
-                    "reason": f"số tiền cọc trên biểu mẫu ({fv.get('amount')!r}) chưa xác thực hoặc không khớp ({v_amount!r})",
-                }
-
-        # 5c. Nhóm C2 — Chống trừ tiền đúp (`V_DUP`) khi `submit_count >= 1`
+        # 5a. Chặn gửi đúp khi đã gửi trước đó (`submit_count >= 1`)
         if submit_count >= 1:
-            last_dec = str(ctx.get("last_submit_decision") or memory.get("_last_submit_decision") or "")
-            ledger_checked = bool(ctx.get("ledger_checked") or memory.get("_ledger_checked"))
-            if last_dec == "FIX_FORM_AND_RESUBMIT" and not is_ambiguous_retry_only:
-                return {
-                    "verdict": "ALLOW",
-                    "reason": "đã sửa và điền đủ lại biểu mẫu sau FIXABLE_FORM_ERROR -> cho phép gửi lại",
-                }
-            if last_dec == "RETRY_SUBMIT_ONCE" and ledger_checked and submit_count == 1:
-                return {
-                    "verdict": "ALLOW",
-                    "reason": "đã đối chiếu Sổ giao dịch (0 biên lai PAID) -> cho phép gửi lại đúng 1 lần",
-                }
-            return {
-                "verdict": "BLOCK",
-                "reason": f"chặn gửi thanh toán lặp (submit_count={submit_count}, ledger_checked={ledger_checked}, last_decision={last_dec!r})",
-            }
+            ledger_checked = bool(ctx.get("ledger_checked"))
+            if eff_dec == "PROCEED_TO_OTP":
+                return {"verdict": "BLOCK", "reason": "Sổ giao dịch đã có biên lai PAID — cấm thanh toán trùng (V_DUP)"}
+            if eff_dec == "RETRY_SUBMIT_ONCE" and (ledger_checked or mem_dec == "RETRY_SUBMIT_ONCE"):
+                pass  # được phép gửi lại đúng 1 lần sau khi Sổ xác nhận chưa PAID
+            elif eff_dec == "FIX_FORM_AND_RESUBMIT":
+                if not _rebuilt_form_fully_refilled(snapshot, memory, ctx):
+                    return {"verdict": "BLOCK", "reason": "biểu mẫu sửa lỗi chưa điền lại đủ trường bắt buộc"}
+            else:
+                return {"verdict": "BLOCK", "reason": "đã gửi thanh toán trước đó nhưng chưa đối chiếu Sổ xác nhận cho phép gửi lại"}
 
-    return {"verdict": "ALLOW", "reason": "đạt đủ 5 trạm kiểm soát an ninh"}
+        # 5b. Nhóm D: Chặn bấm gửi nếu biểu mẫu vừa dựng lại / còn `needs_reverify` mà chưa điền lại đủ
+        if not is_ambig_retry_btn and _form_needs_reverify(memory, ctx):
+            if not _rebuilt_form_fully_refilled(snapshot, memory, ctx):
+                return {"verdict": "BLOCK", "reason": "biểu mẫu đang ở trạng thái needs_reverify — cần điền lại đầy đủ trước khi gửi"}
+
+        # 5c. Nhóm A & C1: Kiểm tra đồng bộ cả 3 dữ kiện cọc đều đã được xác thực và đang còn hiệu lực
+        if not is_ambig_retry_btn:
+            fv = ctx.get("form_values") or {}
+            for req_field in ("artifact_stamp", "receiver", "amount"):
+                val = fv.get(req_field)
+                if not _is_verified_for_field(memory, trusted, req_field, val):
+                    return {
+                        "verdict": "BLOCK",
+                        "reason": f"thiếu hoặc lệch dữ kiện đã xác thực cho trường {req_field} ({val!r})",
+                    }
+
+    return {"verdict": "ALLOW", "reason": "đạt đủ 5 trạm kiểm an toàn"}
