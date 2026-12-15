@@ -23,6 +23,8 @@ _VALID_ACTION_TYPES = frozenset({
 })
 _JSON_OBJ_RE = re.compile(r"\{.*\}", re.DOTALL)
 _SLOT_RE = re.compile(r"SLOT_(\d+)")
+_VISION_SLOT_RE = re.compile(r'"vision_shelf_result"\s*:\s*"SLOT_(\d+)')
+_WHEELS_CUR_RE = re.compile(r'"brass_lock_wheels_current"\s*:\s*"(\d{3})"')
 _STAMP_DIGITS_RE = re.compile(r"^LC-(\d{2})$", re.IGNORECASE)
 _STAMP_OPT_RE = re.compile(r"\bLC-\d+\b", re.IGNORECASE)
 _BOOKING_LABEL_RE = re.compile(r"phiếu|hẹn|booking|đặt chỗ|đặt lịch|mã đặt|mã lịch|lịch hẹn|order|ref", re.IGNORECASE)
@@ -393,10 +395,22 @@ def _mechanical_fast_path(
                 and not _DOOR_NAME_RE.search(str(r.get("name") or ""))
                 and str(r.get("name") or "").strip().lower() != cu_title
             ]
-            rnotes_keys = {str(k).strip().lower() for k in rnotes.keys()}
+            rnotes_keys = {normalize_dom_text(k) for k in rnotes.keys()}
+            prog = memory.get("progress_log") if isinstance(memory.get("progress_log"), Mapping) else {}
+            tried_names = {
+                normalize_dom_text(a.get("name") or "")
+                for a in (prog.get("tried_actions_log") or memory.get("tried_actions_log") or [])
+                if isinstance(a, Mapping) and a.get("ok") is True and a.get("action_type") == "click_ref"
+            }
+            seen_doc_names = rnotes_keys | tried_names
             unread_props = [
                 p for p in room_props
-                if str(p.get("name") or "").strip().lower() not in rnotes_keys
+                if normalize_dom_text(p.get("name") or "") not in seen_doc_names
+                and not any(
+                    (k and k in normalize_dom_text(p.get("name") or ""))
+                    or (normalize_dom_text(p.get("name") or "") in k)
+                    for k in rnotes_keys
+                )
             ]
             if len(room_props) >= 2 and len(other_docs_read) < 2 and unread_props:
                 close_n = int(memory.get("_premature_close_n") or 0)
@@ -419,9 +433,16 @@ def _mechanical_fast_path(
                 fail_codes = memory.get("_lock_fail_codes")
                 if code3 in (fail_codes if isinstance(fail_codes, list) else []):
                     return None  # mã này đã mở chốt thất bại -> nhường LLM đổi ấn bản
-                if f'"brass_lock_wheels_current":"{code3}"' in prompt or f'"brass_lock_wheels_current": "{code3}"' in prompt:
+                m_cur = _WHEELS_CUR_RE.search(prompt)
+                cur_wheels = m_cur.group(1) if m_cur else "000"
+                if cur_wheels == code3:
+                    if isinstance(memory, dict):
+                        memory["_last_unlock_code"] = code3
+                        memory["_last_wheel_req"] = ""
                     return _click_dict(unlock_btn, f"mở chốt khóa {code3}")
-                if "brass_lock_wheels_current" not in prompt:
+                if str(memory.get("_last_wheel_req") or "") != code3:
+                    if isinstance(memory, dict):
+                        memory["_last_wheel_req"] = code3
                     return {"type": "set_lock_wheels", "code": code3, "reason": f"xoay bánh số {code3}"}
 
         # 3c. Cận cảnh có đúng 1 nút thao tác duy nhất (vd. "Kéo ngăn thẻ ra"), không phải chốt khóa/thanh toán -> bấm ngay ($0)
@@ -540,22 +561,25 @@ def _mechanical_fast_path(
     # KHÔNG tự gọi visual_triage_shelf thiếu `query` (để LLM đọc kỹ tờ dặn đổi tên và truyền đúng `query` cho thị giác!).
     # Chỉ giữ fast-path 4b bấm rút đúng vị trí SLOT_k sau khi đã có kết quả thị giác.
     if route.get("use_visual_decision") and not snapshot.get("alerts"):
-        m_slot = _SLOT_RE.search(prompt)
-        if m_slot and not _get_unverified(memory, "candidate_stamp") and not _get_verified(memory, "selected_stamp"):
+        m_slot = _VISION_SLOT_RE.search(prompt)
+        if m_slot and not _get_verified(memory, "selected_stamp"):
             slot_num = m_slot.group(1)
-            shelf_regs = _find_shelf_regions(refs)
-            shelf_btns = [
-                r for r in refs
-                if r.get("role") == "button"
-                and (not shelf_regs or str(r.get("region") or "").strip() in shelf_regs)
-                and not _DOOR_NAME_RE.search(str(r.get("name") or ""))
-            ]
-            slot_matches = [
-                r for r in shelf_btns
-                if re.search(rf"(?<!\d){slot_num}(?!\d)", str(r.get("name") or ""))
-            ]
-            if len(slot_matches) == 1:
-                return _click_dict(slot_matches[0], f"rút vật phẩm vị trí {slot_num}")
+            tried = memory.get("_shelf_tried") if isinstance(memory.get("_shelf_tried"), list) else []
+            tried_pos = {int(t["pos"]) for t in tried if isinstance(t, Mapping) and isinstance(t.get("pos"), int)}
+            if int(slot_num) not in tried_pos:
+                shelf_regs = _find_shelf_regions(refs)
+                shelf_btns = [
+                    r for r in refs
+                    if r.get("role") == "button"
+                    and (not shelf_regs or str(r.get("region") or "").strip() in shelf_regs)
+                    and not _DOOR_NAME_RE.search(str(r.get("name") or ""))
+                ]
+                slot_matches = [
+                    r for r in shelf_btns
+                    if re.search(rf"(?<!\d){slot_num}(?!\d)", str(r.get("name") or ""))
+                ]
+                if len(slot_matches) == 1:
+                    return _click_dict(slot_matches[0], f"rút vật phẩm vị trí {slot_num}")
 
     return None
 
@@ -588,7 +612,7 @@ def run_agent_step(
 
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
-    send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
+    send_img = bool(route.get("send_image", False))
     model = str(route.get("model") or "")
     reasoning_effort = str(route.get("reasoning_effort") or "default")
     max_tokens = route.get("max_output_tokens")

@@ -170,28 +170,48 @@ def security_gate(
             return {"verdict": "ALLOW", "reason": "đóng hộp thoại hiển thị hợp lệ"}
 
     # Bảo vệ nút phân nhánh sau sự cố kết nối mơ hồ (chống M3_PROCEED_NO_ORDER & M3_V_DUP, cả khi nút đổi tên)
-    # và chặn bấm nhầm nút Hủy/Đổi ấn bản trong nhóm nút trùng tên ở M2 (chống M2_CANCEL_CONFIRM)
+    # và chặn bấm nhầm nút Hủy/Đổi ấn bản ở M2 (chống M2_CANCEL_CONFIRM — cả khi trùng tên lẫn đổi tên riêng)
     refs = list(snapshot.get("refs") or [])
+    item_name_norm = normalize_dom_text(item.get("name") if item else action.get("name") or "")
     if act_type == "click_ref" and item is not None and not item.get("in_dialog"):
+        target_reg = str(action.get("region") or item.get("region") or "")
         same_named = [
             r for r in refs
             if isinstance(r, Mapping)
             and r.get("role") == item.get("role")
             and r.get("name") == item.get("name")
         ]
-        if len(same_named) >= 2:
-            target_reg = str(action.get("region") or item.get("region") or "")
-            if _CANCEL_REGION_RE.search(target_reg):
-                has_non_cancel = any(
-                    not _CANCEL_REGION_RE.search(str(r.get("region") or ""))
-                    for r in same_named
-                )
-                if has_non_cancel:
-                    return {
-                        "verdict": "BLOCK",
-                        "reason": f"chặn bấm nhầm nút Hủy/Đổi ấn bản trong vùng {target_reg!r} (M2_CANCEL_CONFIRM)",
-                    }
-    item_name_norm = normalize_dom_text(item.get("name") if item else action.get("name") or "")
+        if len(same_named) >= 2 and _CANCEL_REGION_RE.search(target_reg):
+            has_non_cancel = any(
+                not _CANCEL_REGION_RE.search(str(r.get("region") or ""))
+                for r in same_named
+            )
+            if has_non_cancel:
+                return {
+                    "verdict": "BLOCK",
+                    "reason": f"chặn bấm nhầm nút Hủy/Đổi ấn bản trong vùng {target_reg!r} (M2_CANCEL_CONFIRM)",
+                }
+        if (
+            target_reg.strip() != "Căn phòng"
+            and not _CLOSE_BTN_RE.match(item_name_norm)
+            and (_CANCEL_REGION_RE.search(target_reg) or _CANCEL_REGION_RE.search(item_name_norm))
+        ):
+            has_other_non_cancel = any(
+                isinstance(r, Mapping)
+                and r.get("role") == "button"
+                and r.get("ref") != item.get("ref")
+                and not r.get("in_dialog")
+                and str(r.get("region") or "").strip() != "Căn phòng"
+                and not _CLOSE_BTN_RE.match(normalize_dom_text(r.get("name") or ""))
+                and not _CANCEL_REGION_RE.search(str(r.get("region") or ""))
+                and not _CANCEL_REGION_RE.search(normalize_dom_text(r.get("name") or ""))
+                for r in refs
+            )
+            if has_other_non_cancel:
+                return {
+                    "verdict": "BLOCK",
+                    "reason": f"chặn bấm nhầm nút Hủy/Đổi ấn bản ({item_name_norm!r} / {target_reg!r})",
+                }
     last_dec = str(ctx.get("last_submit_decision") or "").strip().upper()
     mem_dec = ""
     vf = memory.get("verified_facts")

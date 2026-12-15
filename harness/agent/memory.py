@@ -234,6 +234,12 @@ def update_memory(
         memory["_vision_retry_mark"] = 0
         memory["_lock_fail_codes"] = []
         memory["_premature_close_n"] = 0
+        memory["_last_unlock_code"] = ""
+        memory["_last_wheel_req"] = ""
+        memory["_dirty_at_tried_len"] = 0
+        vf_rc = memory.get("verified_facts")
+        if isinstance(vf_rc, dict):
+            vf_rc.pop("form_submission_state", None)
     close_ref = next(
         (r for r in refs if isinstance(r, Mapping) and _CLOSE_BTN_RE.match(str(r.get("name") or ""))),
         None,
@@ -320,7 +326,8 @@ def update_memory(
             "đã mở thành công",
             "ấn bản đang cầm",
             "thẻ kho xác nhận",
-            "đã mở",
+            "chốt đã bật",
+            "bật chốt thành công",
         )
     )
 
@@ -341,8 +348,16 @@ def update_memory(
                 memory["_shelf_tried"] = shelf_tried
             if not any(isinstance(t, dict) and t.get("stamp") == stamp_val for t in shelf_tried):
                 pos_m = re.search(r"vị trí\s+(\d+)", text, re.IGNORECASE)
+                pos_val = int(pos_m.group(1)) if pos_m else (int(m_book.group(1)) if m_book else None)
+                if pos_val is None:
+                    prog_t = memory.get("progress_log") if isinstance(memory.get("progress_log"), Mapping) else {}
+                    tlog = list(prog_t.get("tried_actions_log") or memory.get("tried_actions_log") or [])
+                    if tlog and isinstance(tlog[-1], Mapping):
+                        m_last = re.search(r"(?:vị trí|slot|ô|mục)\s*[_#]?\s*(\d+)\b", str(tlog[-1].get("name") or ""), re.IGNORECASE)
+                        if m_last:
+                            pos_val = int(m_last.group(1))
                 shelf_tried.append({
-                    "pos": int(pos_m.group(1)) if pos_m else (int(m_book.group(1)) if m_book else None),
+                    "pos": pos_val,
                     "stamp": stamp_val,
                     "step": step,
                 })
@@ -369,18 +384,22 @@ def update_memory(
                     channel="dom_text",
                 )
 
-    # Ghi nhận mã khoá Hộp đồng đã mở chốt thất bại (banner chứa đúng mã đã thử) -> fast-path không lặp lại
+    # Ghi nhận mã khoá Hộp đồng đã mở chốt thất bại (từ banner HOẶC từ mã vừa bấm mở chốt nếu alert đổi câu chữ)
     fail_scan = combined_norm + " " + normalize_dom_text(" ".join(alerts))
     m_fail = _LOCK_FAIL_CODE_RE.search(fail_scan)
+    code_fail = ""
     if m_fail:
         code_fail = re.sub(r"\D", "", m_fail.group(1))[:3]
-        if len(code_fail) == 3:
-            fc = memory.get("_lock_fail_codes")
-            if not isinstance(fc, list):
-                fc = []
-                memory["_lock_fail_codes"] = fc
-            if code_fail not in fc:
-                fc.append(code_fail)
+    elif has_lock_wheels and alerts and str(memory.get("_last_unlock_code") or "").isdigit():
+        code_fail = str(memory.get("_last_unlock_code") or "")[:3]
+    if len(code_fail) == 3:
+        fc = memory.get("_lock_fail_codes")
+        if not isinstance(fc, list):
+            fc = []
+            memory["_lock_fail_codes"] = fc
+        if code_fail not in fc:
+            fc.append(code_fail)
+        memory["_last_unlock_code"] = ""
 
     # Đường thăng cấp thực tế khi qua phòng sau khi bấm mở chốt Hộp khóa đồng thành công
     prog = memory.get("progress_log") if isinstance(memory.get("progress_log"), Mapping) else {}

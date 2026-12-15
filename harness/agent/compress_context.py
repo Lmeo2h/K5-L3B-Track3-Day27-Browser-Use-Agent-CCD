@@ -294,6 +294,11 @@ def _build_unread_props_note(snapshot: Snapshot, ctx: StepContext) -> str:
     mem = ctx.get("memory") or {}
     rnotes = mem.get("_room_notes") if isinstance(mem.get("_room_notes"), Mapping) else {}
     seen_names = {str(k).strip().lower() for k in rnotes.keys()}
+    clicked_names = {
+        str(a.get("name") or "").strip().lower()
+        for a in _tried_log(ctx)
+        if isinstance(a, Mapping) and a.get("ok") is True and a.get("action_type") == "click_ref"
+    }
     unread: list[str] = []
     for r in refs:
         if not isinstance(r, Mapping):
@@ -303,7 +308,8 @@ def _build_unread_props_note(snapshot: Snapshot, ctx: StepContext) -> str:
         name = str(r.get("name") or "").strip()
         if not name or _LOCKED_DOOR_RE.search(name) or _CLOSE_BTN_RE.match(name):
             continue
-        if name.lower() not in seen_names:
+        nl = name.lower()
+        if nl not in seen_names and nl not in clicked_names and not any((k and k in nl) or (nl in k) for k in seen_names):
             unread.append(name)
     if not unread:
         return ""

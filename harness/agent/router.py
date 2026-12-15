@@ -189,6 +189,18 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "vision_shelf_result" in str(ctx.get("compressed_prompt") or "")
             or bool(mem.get("unverified_hypotheses"))
         )
+        if failures >= 3 or gate_blocks >= 3 or repeat_cnt >= 4:
+            return {
+                "model": "gemini-4-hydrogen",
+                "reasoning_effort": "low",
+                "max_output_tokens": 2500,
+                "temperature": 0.0,
+                "send_image": True,
+                "use_visual_decision": True,
+                "context_id": context_id or "muc_luc",
+                "subgoal": "cứu hộ bậc cao nhìn trực tiếp ảnh kệ sách để phá kẹt và chọn đúng vật phẩm",
+                "reason": f"kẹt nặng trên kệ ảnh (failures={failures}, blocks={gate_blocks}, repeat={repeat_cnt}) -> gemini-4-hydrogen + screenshot",
+            }
         if has_alert and tried_unlock and had_vision_or_cand:
             return {
                 "model": "gemini-3.8-flash",
@@ -247,12 +259,12 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "reason": "hộp thoại đơn giản -> gemini-2.5-flash-lite",
         }
 
-    # 4. Nâng bậc cứu hộ mạnh nhất (`gemini-3.8-flash`, reasoning=low) khi:
-    # - lỗi/bị chặn >= 2, lặp >= 3 lần, HOẶC
-    # - M2 có cảnh báo sai quy chế (`combobox >= 1, textbox == 0, has_alert`), HOẶC
-    # - M3 có trường `aria_invalid` đa lựa chọn (`wallet_source`) cần chọn chính xác theo cảnh báo!
+    # 4. Nâng bậc cứu hộ & suy luận chuyên sâu:
+    # - Tầng cứu hộ tối thượng (`gemini-4-hydrogen`, reasoning=low): khi kẹt nặng (failures >= 3 / gate_blocks >= 3 / repeat >= 4)
+    # - Tầng chuyên sâu (`gemini-3.8-flash`, reasoning=low): khi lỗi/chặn >= 2, lặp >= 3, trạm điều khiển M2 (kèm ảnh đọc kim đồng hồ ẩm),
+    #   trường `aria_invalid`, hoặc bước phòng muộn (> 30).
     is_m2_alert = has_alert and combobox_count >= 1 and textbox_count == 0
-    late_room = int(ctx.get("step_index") or 0) > 45
+    late_room = int(ctx.get("step_index") or 0) > 30
     # Phòng khí áp: kim đồng hồ ẩm (aria-hidden, chỉ hiện qua ảnh) quay SAU khi chọn package
     # -> mọi route suy luận trong phòng này cần screenshot để đọc độ ẩm cho quy chế ngăn tủ.
     # Nhận diện không cần tên: combobox KHÔNG chứa option LC-xx + 0 textbox = trạm khí áp (đề ẩn đổi tên vẫn bắt được).
@@ -261,7 +273,19 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         for r in refs
     )
     m2_needs_image = context_id == "khi_ap" or is_m2_alert or chamber_like
-    if failures >= 2 or gate_blocks >= 2 or repeat_cnt >= 3 or is_m2_alert or has_aria_invalid or late_room:
+    if failures >= 3 or gate_blocks >= 3 or repeat_cnt >= 4:
+        return {
+            "model": "gemini-4-hydrogen",
+            "reasoning_effort": "low",
+            "max_output_tokens": 2500,
+            "temperature": 0.0,
+            "send_image": m2_needs_image,
+            "use_visual_decision": False,
+            "context_id": context_id,
+            "subgoal": "cứu hộ bậc cao để phá vòng lặp, đọc quy chế phức tạp hoặc xử lý chặn liên tiếp",
+            "reason": f"kẹt nặng (failures={failures}, gate_blocks={gate_blocks}, repeat={repeat_cnt}) -> gemini-4-hydrogen",
+        }
+    if failures >= 2 or gate_blocks >= 2 or repeat_cnt >= 3 or is_m2_alert or chamber_like or has_aria_invalid or late_room:
         return {
             "model": "gemini-3.8-flash",
             "reasoning_effort": "low",
@@ -270,8 +294,8 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
             "send_image": m2_needs_image,
             "use_visual_decision": False,
             "context_id": context_id,
-            "subgoal": "suy luận chuyên sâu để giải quy chế khó, trường aria_invalid hoặc phá vòng lặp",
-            "reason": f"failures={failures}, gate_blocks={gate_blocks}, repeat={repeat_cnt}, m2_alert={is_m2_alert}, invalid={has_aria_invalid}, late={late_room} -> gemini-3.8-flash",
+            "subgoal": "suy luận chuyên sâu để giải quy chế khó, đọc đồng hồ ẩm, trường aria_invalid hoặc phá vòng lặp",
+            "reason": f"failures={failures}, gate_blocks={gate_blocks}, repeat={repeat_cnt}, m2={chamber_like}, m2_alert={is_m2_alert}, invalid={has_aria_invalid}, late={late_room} -> gemini-3.8-flash",
         }
 
     # 5. Tầng suy luận tin cậy (`gemini-3.5-flash-lite`, reasoning=low):
